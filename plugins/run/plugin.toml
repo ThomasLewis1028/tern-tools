@@ -1,0 +1,14 @@
+schema = 1
+id = "run"
+name = "Run"
+version = "0.1.0"
+description = "Run configurations per project: saved in .tern/run.json, edited in a block, run in a reused shell pane."
+icon = "play"
+host = "host.luau"
+window = "window.luau"
+
+[[blocks]]
+id = "configs"
+title = "Run Configurations"
+icon = "sliders"
+palette = false

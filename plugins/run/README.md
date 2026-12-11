@@ -1,0 +1,97 @@
+# run
+
+A [Tern](https://stencil.so/tern) plugin, part of [tern-tools](../../README.md): JetBrains-style run
+configurations for a project.
+
+The window
+half adds a "Run" group to the command palette (only in a directory that is a
+project), a `▶ <name>` segment to the widget bar's Plugin segments, and runs a
+configuration in a shell pane: the first run splits one below the pane you were
+in, with focus left where it was; later runs reuse it, interrupting a command
+still running there first.
+
+```bash
+tern plugin install github.com/ThomasLewis1028/tern-tools/plugins/run
+# or, from a checkout: tern plugin link plugins/run
+tern plugin list                  # run ... ready
+```
+
+| Command | Default chord | Does |
+|---|---|---|
+| Run selected configuration | Ctrl+Shift+F10 | runs the last selected one for this project (the picker when none) |
+| Run configuration… | Alt+Shift+F10 | picker: Saved, then Detected, then Edit configurations… |
+| Run with arguments… | - | pick one, edit its arguments, run once without saving them |
+| Stop run | Alt+Shift+F2 | sends Ctrl+C to the selected configuration's pane |
+| Edit run configurations | - | opens the `run.configs` block beside the pane |
+| Edit run configurations file | - | opens `.tern/run.json`, creating an empty one |
+
+Tern's own keymap already binds Shift+F10 and Ctrl+F2 (a plugin chord it
+binds is left out, with a `plugin bind left out` warning). To get Rider's
+chords anyway, put `"shift+f10": "plugin.run.run"` and
+`"ctrl+f2": "plugin.run.stop"` in `settings.json` `keybinds`; user entries win.
+
+A *project* is the nearest directory up from the pane's with a
+`.tern/run.json`; else the git root, when a `*.csproj`, `*.sln`, `*.slnx`,
+`project.godot`, `Cargo.toml`, Gradle file or `pom.xml` sits anywhere between
+the pane and it; else, with no git root, the topmost such directory below
+`$HOME`. Without a file the picker still offers what the project suggests:
+Godot (`Player`, `Editor` with the newest `godot4`/`godot`/`godot-mono` on
+`PATH` or `Godot_v*_linux.x86_64` in `../godot/`, and `dotnet build` of the
+solution before Player), every runnable non-Godot, non-test csproj up to three
+levels down (`dotnet run --project`), `cargo run` and each `src/bin`, Gradle
+`run`/`bootRun`, Maven `exec:java`/`spring-boot:run`. Nothing is written until
+you Add one in the editor.
+
+`<root>/.tern/run.json`:
+
+```json
+{
+  "version": 1,
+  "configurations": [
+    {
+      "name": "Player",
+      "program": "../godot/Godot_v4.7.2-stable_mono_linux.x86_64",
+      "args": "--path .",
+      "cwd": ".",
+      "env": { "GODOT_VERBOSE": "1" },
+      "before": "dotnet build AbCaelestis.sln"
+    }
+  ]
+}
+```
+
+`name` (unique) and `program` are required. `args` and `before` are shell
+text, passed as written (quotes and `$VARS` work); `program`, `cwd` and the
+`env` values are literal. `cwd` is relative to the project root (absolute and
+`~/` work; default the root), and `program` and `args` start there. `before`
+runs first and the program starts only if it succeeds. `${root}` is the
+project root in all of them. A bad file names the field
+(`configurations[2].program: required`) in a toast and in the editor, and the
+editor won't save over it. The plugin writes the file with two-space indent,
+that key order, empty optional fields left out and a trailing newline, so
+diffs stay small. The line a run types is
+`cd '<cwd>' && clear && <before> && K='v' 'program' args`: environment as an
+assignment prefix, not `env`, so shell functions still apply.
+
+The editor block (`run.configs`) has the saved configurations and detected
+ones on the left (Add saves one) and a form on the right: Run, Save,
+Duplicate, Revert, Delete, Edit as file. Edits are kept per row until you Save
+and survive a plugin reload. The file is re-read when it changes on disk, and
+the editor says so if the selected one was removed. Run in the editor goes
+through a `tern-run://run?root=…&name=…` link that the window half answers.
+
+Selected configuration and pane ids are per-machine state in the plugin's
+data directory (`tern.kv`), never in the repo file. Limits: the window half
+reads the local disk, so panes on a remote host aren't projects; only Linux
+shells with Tern's integration are tested.
+
+## Keeping `.tern/run.json` out of git
+
+Run configurations are personal (your Godot path, your arguments), so ignore the
+file rather than commit it. Once, for every repository on the machine:
+
+```bash
+echo '.tern/run.json' >> "$(git config --global core.excludesFile || echo ~/.config/git/ignore)"
+```
+
+or per repository, in its `.gitignore`.
