@@ -18,6 +18,10 @@ struct Cli {
 	/// The connections file (default: $XDG_CONFIG_HOME/tern-db/connections.toml).
 	#[arg(long, global = true, value_name = "FILE")]
 	config: Option<PathBuf>,
+	/// Speak the Tern Surface Protocol over plain stdin and stdout, without a console: for a Windows program started from
+	/// WSL, whose interop gives it pipes. The caller puts the other end's terminal in raw mode (`stty raw -echo`).
+	#[arg(long, global = true, env = "TERN_DB_TSP_STDIO", action = clap::ArgAction::SetTrue, value_parser = clap::builder::BoolishValueParser::new())]
+	tsp_stdio: bool,
 	#[command(subcommand)]
 	command: Option<Command>,
 }
@@ -49,6 +53,9 @@ enum Command {
 
 fn main() -> ExitCode {
 	let cli = Cli::parse();
+	if cli.tsp_stdio {
+		tern_db::stdio::enable();
+	}
 	let path = cli.config.unwrap_or_else(config::config_path);
 	let command = cli.command.unwrap_or(Command::Open { name: None });
 	match run(&command, &path) {

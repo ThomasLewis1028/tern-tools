@@ -28,6 +28,14 @@ then in the checkout's `target/release`, so `cargo build --release` is enough wh
 Everything the program links is Rust (TLS is rustls). The Linux release is a fully static musl build that runs on any
 distribution; a `cargo install` build on Linux needs only glibc.
 
+### Without a console: `--tsp-stdio`
+
+`tern-db --tsp-stdio …` (or `TERN_DB_TSP_STDIO=1`) speaks the Tern Surface Protocol over plain standard input and output
+instead of a console. It exists for a Windows `tern-db.exe` started from WSL, whose interop hands it pipes: put the WSL
+pty in raw mode first (`stty raw -echo; tern-db.exe --tsp-stdio open NAME; stty sane`). Only Tern's `hello` reply counts as
+a handshake (no DA1 probe, and a DA1 answer from a console host is ignored); with no reply within five seconds it says so
+and exits 2. The window size arrives as TSP resize events. The `db` plugin does this for WSL panes.
+
 ## The window
 
 `tern-db` (or `tern-db open`) opens one window with **every connection from the configuration** in a sidebar, as a data

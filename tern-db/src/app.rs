@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use tern_sdk::ui::{self, Column, Node, TableRow, TextAlign};
 use tern_sdk::wire::feature;
-use tern_sdk::{Font, Input, Key, Options, Session, Surface, SurfaceOptions, Waker, spans};
+use tern_sdk::{Font, Input, Key, Options, Surface, SurfaceOptions, Waker, spans};
 
 use crate::catalog::Catalog;
 use crate::completion::{self, Candidate};

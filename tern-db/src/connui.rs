@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use tern_sdk::ui::{self, Bound, Column, Extent, Node, SelectOption, TableRow, View};
 use tern_sdk::wire::feature;
-use tern_sdk::{Font, Input, Key, Options, Session, Surface, SurfaceOptions, Waker, spans};
+use tern_sdk::{Font, Input, Key, Options, Surface, SurfaceOptions, Waker, spans};
 
 use crate::app::{Msg as Wire, alt, chord, edit_keys};
 use crate::config::{self, Auth, Connection, Encrypt, Kind, SslMode};
@@ -1809,10 +1809,10 @@ fn first_line(text: &str) -> String {
 pub fn run(path: &Path, start: &Start) -> Result<(), tern_sdk::Error> {
 	let options =
 		Options::new().app("tern-db").version(env!("CARGO_PKG_VERSION")).feature(feature::EDIT).feature(feature::UNDO);
-	let Some(mut session) = Session::<Wire>::connect(options)? else {
-		eprintln!("tern-db add and connections draw through the Tern Surface Protocol: run them in a Tern pane.");
-		std::process::exit(2);
-	};
+	let mut session = crate::stdio::connect::<Wire>(
+		options,
+		"tern-db add and connections draw through the Tern Surface Protocol: run them in a Tern pane.",
+	)?;
 	let title = match start {
 		Start::Manage => "Database connections",
 		Start::Add => "Add database connection",
@@ -1849,7 +1849,11 @@ pub fn run(path: &Path, start: &Start) -> Result<(), tern_sdk::Error> {
 fn exec_open(path: &Path, name: &str) {
 	let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tern-db"));
 	let mut command = std::process::Command::new(exe);
-	command.arg("--config").arg(path).arg("open").arg(name);
+	command.arg("--config").arg(path);
+	if crate::stdio::enabled() {
+		command.arg("--tsp-stdio");
+	}
+	command.arg("open").arg(name);
 	#[cfg(unix)]
 	{
 		use std::os::unix::process::CommandExt;
