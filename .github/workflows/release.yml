@@ -165,19 +165,28 @@ jobs:
           merge-multiple: true
           path: dist
 
-      - name: Checksums
+      # Each archive is published twice: tern-db-<version>-<target>.<ext> and tern-db-<target>.<ext>. The unversioned name
+      # gives every platform a fixed URL, https://github.com/<repo>/releases/latest/download/tern-db-<target>.<ext>
+      # (and .../latest/download/SHA256SUMS), which is a github.com download, not a REST API call. The db plugin uses
+      # those so that "Download tern-db" does not spend api.github.com's 60 unauthenticated requests an hour per IP, which
+      # an office NAT shares. "latest" is the release with the Latest badge: the plugin releases are created with
+      # --latest=false, so it always means the newest tern-db release.
+      - name: Unversioned copies and checksums
         run: |
           set -euo pipefail
           cd dist
+          for f in tern-db-"$VERSION"-*; do
+            cp "$f" "${f/tern-db-"$VERSION"-/tern-db-}"
+          done
           sha256sum tern-db-* > SHA256SUMS
           cat SHA256SUMS
-          [ "$(wc -l < SHA256SUMS)" -eq 3 ] || { echo "::error::expected 3 archives"; exit 1; }
+          [ "$(wc -l < SHA256SUMS)" -eq 6 ] || { echo "::error::expected 3 archives, each twice"; exit 1; }
 
       - name: Create the release
         run: |
           set -euo pipefail
-          flags=()
-          [ "$PRERELEASE" = true ] && flags+=(--prerelease)
+          flags=(--latest)
+          [ "$PRERELEASE" = true ] && flags=(--prerelease)
           gh release create "$TAG" dist/* --verify-tag --title "tern-db $VERSION" --generate-notes "${flags[@]}"
 
   # ---- the plugins: a zip of the plugin folder ---------------------------------------------------------------
