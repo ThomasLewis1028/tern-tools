@@ -1718,10 +1718,12 @@ impl Ui {
 				card = card
 					.icon("lock")
 					.head("Password for the test")
-					.meta(match (*rejected, f.mssql()) {
-						(true, _) => "The password was refused.",
-						(false, true) => "Not in the keyring.",
-						(false, false) => "Not in ~/.pgpass or the keyring.",
+					.meta(match (*rejected, f.mssql(), secrets::keyring_unavailable().is_some()) {
+						(true, _, _) => "The password was refused.",
+						(false, true, true) => "There is no keyring here.",
+						(false, false, true) => "Not in ~/.pgpass, and there is no keyring here.",
+						(false, true, false) => "Not in the keyring.",
+						(false, false, false) => "Not in ~/.pgpass or the keyring.",
 					})
 					.end(run)
 					.child(
@@ -1739,14 +1741,16 @@ impl Ui {
 								})
 								.on_undo(Msg::Undo(FormField::Password).into()),
 						),
-					)
-					.child(
+					);
+				if secrets::keyring_unavailable().is_none() {
+					card = card.child(
 						ui::switch("Remember in keyring")
 							.key("remember")
 							.hint("Stored in the Secret Service, never in a file.")
 							.on(f.remember)
 							.on_change(|c| Msg::Remember(c.value.as_bool().unwrap_or(false)).into()),
 					);
+				}
 				if *rejected {
 					card = card.tone("error");
 				}

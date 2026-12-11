@@ -202,6 +202,12 @@ impl App {
 		let c = &l.conn;
 		let why = if rejected {
 			format!("The password from {} was refused.", source.map_or("the prompt", Source::label))
+		} else if let Some(why) = crate::secrets::keyring_unavailable() {
+			if c.kind == crate::config::Kind::Postgres {
+				format!("Not in ~/.pgpass, and {why}.")
+			} else {
+				format!("There is no keyring: {why}.")
+			}
 		} else if c.kind == crate::config::Kind::Postgres {
 			"Not in ~/.pgpass or the keyring.".to_owned()
 		} else {
@@ -231,14 +237,17 @@ impl App {
 					.on_click(Msg::Connect(key.to_owned())),
 			)
 			.child(ui::text(spans![ui::span(why).style("muted")]).key("why"))
-			.child(input)
-			.child(
+			.child(input);
+		// Without a keyring there is nothing to remember into: no switch, and the line above says why.
+		if crate::secrets::keyring_unavailable().is_none() {
+			card = card.child(
 				ui::switch("Remember in keyring")
 					.key("remember")
 					.hint("Stored in the Secret Service, never in a file.")
 					.on(l.remember)
 					.on_change(move |c| Msg::Remember(k4.clone(), c.value.as_bool().unwrap_or(false))),
 			);
+		}
 		if rejected {
 			card = card.tone("error");
 		}

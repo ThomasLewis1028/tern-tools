@@ -34,7 +34,7 @@ distribution; a `cargo install` build on Linux needs only glibc.
 instead of a console. It exists for a Windows `tern-db.exe` started from WSL, whose interop hands it pipes: put the WSL
 pty in raw mode first (`stty raw -echo; tern-db.exe --tsp-stdio open NAME; stty sane`). Only Tern's `hello` reply counts as
 a handshake (no DA1 probe, and a DA1 answer from a console host is ignored); with no reply within five seconds it says so
-and exits 2. The window size arrives as TSP resize events. The `db` plugin does this for WSL panes.
+and exits 2. The window size arrives as TSP resize events. The `db` plugin does not use it: a Windows executable started from WSL cannot get its output to Tern at all, and the plugin runs the Linux build inside WSL instead (DEC-011). The flag stays because it is harmless.
 
 ## The window
 
@@ -180,7 +180,8 @@ In this order, first hit wins:
    readable by group or others is ignored, as libpq does.
 2. The Secret Service keyring (GNOME Keyring, KWallet), entry `tern-db` / `user@host:port/database`.
 3. A prompt in the pane. The field is a Tern `secret` input: dots, never the text. Tick "Remember in keyring" to
-   store it once it works. A refused password is asked for again.
+   store it once it works. A refused password is asked for again. With no keyring (no D-Bus session bus, as in a WSL distro
+   without a desktop session) the keyring is not consulted, the prompt says so and the switch is not shown.
 
 The password is never written to a file or a log. The prompt sends it over the pane's own TSP link once;
 `TERN_TSP_RECORD` records that link, so do not record a session that prompts.

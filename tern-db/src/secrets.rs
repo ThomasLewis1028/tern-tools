@@ -152,6 +152,10 @@ pub fn find_password(conn: &Connection) -> Found {
 			Err(e) => found.notes.push(format!("cannot read {}: {e}", path.display())),
 		}
 	}
+	// No keyring here: nothing to find, and nothing to report (the password prompt says so).
+	if keyring_unavailable().is_some() {
+		return found;
+	}
 	match keyring_get(conn) {
 		Ok(Some(pw)) => found.password = Some((pw, Source::Keyring)),
 		Ok(None) => {}
@@ -169,6 +173,43 @@ fn too_open(path: &std::path::Path) -> bool {
 #[cfg(not(unix))]
 fn too_open(_: &std::path::Path) -> bool {
 	false
+}
+
+/// Why the keyring cannot work here, or `None` when it may. On Linux the keyring is the Secret Service on the D-Bus session
+/// bus; a WSL distro without a desktop session has none, and then no password can be stored and none will be found. The
+/// check only looks for the bus (no connection, so no unlock prompt): a bus without a Secret Service still fails at use,
+/// which every caller already survives.
+pub fn keyring_unavailable() -> Option<&'static str> {
+	static WHY: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+	*WHY.get_or_init(|| {
+		if session_bus_missing(std::env::var_os("DBUS_SESSION_BUS_ADDRESS").as_deref(), runtime_dir().as_deref()) {
+			Some("there is no Secret Service here (no D-Bus session bus)")
+		} else {
+			None
+		}
+	})
+}
+
+/// `$XDG_RUNTIME_DIR`, else `/run/user/<euid>`: where zbus looks for the session bus when no address is set.
+#[cfg(unix)]
+fn runtime_dir() -> Option<PathBuf> {
+	// SAFETY: `geteuid` has no preconditions.
+	let euid = unsafe { libc::geteuid() };
+	Some(std::env::var_os("XDG_RUNTIME_DIR").map_or_else(|| PathBuf::from(format!("/run/user/{euid}")), PathBuf::from))
+}
+
+#[cfg(not(unix))]
+fn runtime_dir() -> Option<PathBuf> {
+	None
+}
+
+/// Whether the platform's keyring needs a D-Bus session bus and none is configured: neither an address in the environment
+/// nor the socket systemd places in the runtime directory.
+fn session_bus_missing(address: Option<&std::ffi::OsStr>, runtime_dir: Option<&std::path::Path>) -> bool {
+	if !cfg!(all(unix, not(target_os = "macos"))) {
+		return false;
+	}
+	address.is_none_or(|a| a.is_empty()) && !runtime_dir.is_some_and(|d| d.join("bus").exists())
 }
 
 /// The keyring service name; `TERN_DB_KEYRING_SERVICE` swaps it for tests.
@@ -249,6 +290,51 @@ mod tests {
 	#[test]
 	fn malformed_lines_are_skipped() {
 		assert!(parse_pgpass("too:few:fields\nway:too:many:fields:here:x\n").is_empty());
+	}
+
+	#[test]
+	#[cfg(all(unix, not(target_os = "macos")))]
+	fn a_session_bus_is_an_address_or_the_runtime_socket() {
+		use std::ffi::OsStr;
+		let dir = std::env::temp_dir().join(format!("tern-db-bus-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		assert!(session_bus_missing(None, None));
+		assert!(session_bus_missing(Some(OsStr::new("")), Some(&dir)));
+		assert!(!session_bus_missing(Some(OsStr::new("unix:path=/run/user/1000/bus")), None));
+		std::fs::write(dir.join("bus"), "").unwrap();
+		assert!(!session_bus_missing(None, Some(&dir)));
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// Re-runs the test binary on `child` with no D-Bus session bus in its environment.
+	#[cfg(all(unix, not(target_os = "macos")))]
+	fn without_a_bus(child: &str) {
+		let empty = std::env::temp_dir().join(format!("tern-db-nobus-{}", std::process::id()));
+		std::fs::create_dir_all(&empty).unwrap();
+		let status = std::process::Command::new(std::env::current_exe().unwrap())
+			.args(["--exact", child, "--nocapture", "--test-threads=1"])
+			.env_remove("DBUS_SESSION_BUS_ADDRESS")
+			.env("XDG_RUNTIME_DIR", &empty)
+			.env("TERN_DB_TEST_NO_BUS", "1")
+			.status()
+			.unwrap();
+		let _ = std::fs::remove_dir(&empty);
+		assert!(status.success(), "{child} failed without a session bus");
+	}
+
+	#[test]
+	#[cfg(all(unix, not(target_os = "macos")))]
+	fn without_a_bus_a_lookup_ends_quietly_and_a_store_fails_cleanly() {
+		if std::env::var_os("TERN_DB_TEST_NO_BUS").is_none() {
+			return without_a_bus("secrets::tests::without_a_bus_a_lookup_ends_with_a_note_not_a_crash");
+		}
+		assert!(keyring_unavailable().is_some());
+		let started = std::time::Instant::now();
+		let found = find_password(&conn("localhost", 5432, "klods", "nobody"));
+		assert!(started.elapsed() < std::time::Duration::from_secs(10));
+		assert!(found.password.is_none());
+		assert!(found.notes.is_empty(), "{:?}", found.notes);
+		assert!(keyring_set(&conn("localhost", 5432, "klods", "nobody"), "x").is_err());
 	}
 
 	#[test]
