@@ -208,6 +208,7 @@ jobs:
       - name: Create the release
         run: |
           set -euo pipefail
-          flags=()
+          # The Latest badge stays on the newest tern-db release: that is the one with downloads people look for.
+          flags=(--latest=false)
           [ "$PRERELEASE" = true ] && flags+=(--prerelease)
           gh release create "$TAG" "dist/$PACKAGE-$VERSION.zip" --verify-tag --title "$PACKAGE $VERSION" --generate-notes "${flags[@]}"
