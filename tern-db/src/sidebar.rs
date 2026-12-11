@@ -3,9 +3,9 @@
 //! Drawn as a `list` of `item`s rather than Tern's `tree` kind: a `tree` reports only chevron toggles, so a
 //! click on a table or a double click could not reach the program.
 //!
-//! A PostgreSQL connection is one database: its rows start at the schemas. A SQL Server connection has several: its
-//! rows start at the databases, and a database that is open shows its schemas, tables and views, columns and indexes
-//! one level further in (DEC-031).
+//! A connection to a server has several databases: its rows start at the databases, and a database that is open shows
+//! its schemas, tables and views, columns and indexes one level further in (DEC-031; PostgreSQL's too, DEC-042). Only
+//! a catalog without a database list (a connection whose engine reports none) starts at the schemas.
 
 use std::collections::{HashMap, HashSet};
 

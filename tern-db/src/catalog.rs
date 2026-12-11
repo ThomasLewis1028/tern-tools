@@ -81,15 +81,14 @@ pub struct Schema {
 	pub relations: Vec<Relation>,
 }
 
-/// Every schema the connection can see (in one database, for an engine that has several).
+/// Every schema the connection can see in one database; a server has several, each read on its own.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Catalog {
 	/// The SQL the names are written in.
 	pub dialect: Dialect,
-	/// The database these schemas belong to; `None` for an engine whose connection is one database.
+	/// The database these schemas belong to.
 	pub database: Option<String>,
-	/// The databases on the server that the login can see, when the engine has several (SQL Server); in the
-	/// catalog of any of them.
+	/// The databases on the server that the login can open (templates left out), in the catalog of any of them.
 	pub databases: Vec<String>,
 	/// The schemas, by name.
 	pub schemas: Vec<Schema>,

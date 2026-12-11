@@ -47,8 +47,9 @@ pub(super) struct Link {
 	pub unlocked: bool,
 	/// The editing connection's thread, once logged in.
 	pub edit_tx: Option<Sender<EditCommand>>,
-	/// Tables described so far, by OID; forgotten when the schema changes.
-	pub table_cache: HashMap<u32, Arc<TableInfo>>,
+	/// Tables described so far, by database (`""` for an engine with one) and OID, which only means something within
+	/// its database; forgotten when the schema changes.
+	pub table_cache: HashMap<(String, u32), Arc<TableInfo>>,
 	// The statement in flight (one at a time on each connection).
 	/// When the running statement or fetch began.
 	pub busy_since: Option<Instant>,

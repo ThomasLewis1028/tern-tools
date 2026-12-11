@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use tern_db::config::{Connection, Kind, SslMode};
-use tern_db::driver::{self, Completed, DbError, Driver, Follow, Page, Remote, Request, Shape, Sink, Target};
+use tern_db::driver::{self, Completed, DbError, Driver, Follow, Page, Remote, Request, Sessions, Shape, Sink, Target};
 use tern_db::edit::{self, FieldKind, Form, Generated, KeyKind, Plan, RowData, TableInfo};
 use tern_db::rowedit::{self, EditCommand, EditDone, EditOutput};
 use tern_db::value::Value;
@@ -67,8 +67,7 @@ fn grab(d: &mut dyn Driver, sql: &str) -> Grab {
 
 /// The editing connection's command layer, with an admin connection beside it for set-up and for "someone else".
 struct Rig {
-	remote: Remote,
-	edit: Option<Box<dyn Driver>>,
+	edit: Sessions,
 	admin: Box<dyn Driver>,
 	next: u64,
 	schema: String,
@@ -79,7 +78,7 @@ impl Rig {
 		let mut admin = remote(false).connect().expect("connect");
 		grab(admin.as_mut(), &format!("DROP SCHEMA IF EXISTS {schema} CASCADE"));
 		grab(admin.as_mut(), &format!("CREATE SCHEMA {schema}"));
-		Self { remote: remote(read_only), edit: None, admin, next: 0, schema: schema.to_owned() }
+		Self { edit: Sessions::new(remote(read_only)), admin, next: 0, schema: schema.to_owned() }
 	}
 
 	fn sql(&mut self, sql: &str) {
@@ -89,7 +88,7 @@ impl Rig {
 
 	fn cmd(&mut self, c: impl FnOnce(u64) -> EditCommand) -> EditDone {
 		self.next += 1;
-		rowedit::run(&self.remote, &mut self.edit, c(self.next))
+		rowedit::run(&mut self.edit, c(self.next))
 	}
 
 	fn table(&mut self, name: &str) -> Arc<TableInfo> {
@@ -99,7 +98,7 @@ impl Rig {
 			Value::Int(n) => u32::try_from(*n).unwrap(),
 			other => panic!("{other:?}"),
 		};
-		match self.cmd(|id| EditCommand::Describe { id, oid }).result.expect("describe") {
+		match self.cmd(|id| EditCommand::Describe { id, database: None, oid }).result.expect("describe") {
 			EditOutput::Described(t) => t,
 			other => panic!("{other:?}"),
 		}
@@ -416,7 +415,8 @@ fn results_that_cannot_be_edited_say_why() {
 		let g = grab(rig.admin.as_mut(), sql);
 		let shape = g.shape.unwrap();
 		let Some(src) = shape.source.clone() else { return "no single source table".to_owned() };
-		let t = match rig.cmd(|id| EditCommand::Describe { id, oid: src.oid }).result.expect("describe") {
+		let t = match rig.cmd(|id| EditCommand::Describe { id, database: None, oid: src.oid }).result.expect("describe")
+		{
 			EditOutput::Described(t) => t,
 			other => panic!("{other:?}"),
 		};

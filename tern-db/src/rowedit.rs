@@ -2,7 +2,8 @@
 //!
 //! A connection of its own (like the catalog's, DEC-006) so a row can be edited while the statement's cursor is
 //! paused on the first connection. It connects when the first command arrives, and again if the connection has
-//! gone away. A write is never retried: after a connection error nobody knows whether it was applied, so the
+//! gone away. A table is read and written on the session of its database (an OID means something in one database
+//! only), as in [`Sessions`]. A write is never retried: after a connection error nobody knows whether it was applied, so the
 //! person is told to reload the row.
 
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use tern_sdk::Waker;
 
-use crate::driver::{DbError, Driver, Edited, ErrorKind, Remote};
+use crate::driver::{DbError, Driver, Edited, ErrorKind, Remote, Sessions};
 use crate::edit::{RowData, TableInfo};
 use crate::worker::Event;
 
@@ -22,6 +23,8 @@ pub enum EditCommand {
 	Describe {
 		/// Request id.
 		id: u64,
+		/// The database the OID is in; `None` is the connection's own.
+		database: Option<String>,
 		/// The table.
 		oid: u32,
 	},
@@ -114,15 +117,15 @@ pub fn spawn(remote: Remote, events: Sender<Event>, waker: Option<Waker>) -> Sen
 	let (tx, rx) = channel();
 	std::thread::Builder::new()
 		.name("rowedit".to_owned())
-		.spawn(move || serve(&remote, &rx, &events, waker.as_ref()))
+		.spawn(move || serve(remote, &rx, &events, waker.as_ref()))
 		.expect("spawn the editing thread");
 	tx
 }
 
-fn serve(remote: &Remote, commands: &Receiver<EditCommand>, events: &Sender<Event>, waker: Option<&Waker>) {
-	let mut driver: Option<Box<dyn Driver>> = None;
+fn serve(remote: Remote, commands: &Receiver<EditCommand>, events: &Sender<Event>, waker: Option<&Waker>) {
+	let mut sessions = Sessions::new(remote);
 	while let Ok(command) = commands.recv() {
-		let done = run(remote, &mut driver, command);
+		let done = run(&mut sessions, command);
 		let ok = events.send(Event::Edit(done)).is_ok();
 		if let Some(w) = waker {
 			w.wake();
@@ -133,17 +136,25 @@ fn serve(remote: &Remote, commands: &Receiver<EditCommand>, events: &Sender<Even
 	}
 }
 
-/// Runs one command on the connection, opening it first when there is none.
-pub fn run(remote: &Remote, driver: &mut Option<Box<dyn Driver>>, command: EditCommand) -> EditDone {
+/// Runs one command on the session of its table's database, opening it first when there is none.
+pub fn run(sessions: &mut Sessions, command: EditCommand) -> EditDone {
 	let started = Instant::now();
 	let (id, sql, result) = match command {
-		EditCommand::Describe { id, oid } => {
-			// Reads are safe to repeat: one new connection when the old one has gone away.
-			let r = with(remote, driver, true, |d| (None, d.describe_table(oid))).1;
+		EditCommand::Describe { id, database, oid } => {
+			// Reads are safe to repeat: one new connection when the old one has gone away. SQL Server's one session
+			// is moved to the database the OID belongs to; a PostgreSQL session is in it already.
+			let r = with(sessions, database.as_deref(), true, |d| {
+				let described = match database.as_deref() {
+					Some(db) => d.use_database(db).and_then(|()| d.describe_table(oid)),
+					None => d.describe_table(oid),
+				};
+				(None, described)
+			})
+			.1;
 			(id, None, r.map(|t| EditOutput::Described(Arc::new(t))))
 		}
 		EditCommand::Read { id, table, cols, key } => {
-			let r = with(remote, driver, true, |d| {
+			let r = with(sessions, table.database.as_deref(), true, |d| {
 				let e = d.read_row(&table, &cols, &key);
 				(None, e.result)
 			})
@@ -151,16 +162,20 @@ pub fn run(remote: &Remote, driver: &mut Option<Box<dyn Driver>>, command: EditC
 			(id, None, r.map(EditOutput::Row))
 		}
 		EditCommand::Update { id, table, cols, key, xmin, changes, write } => {
-			let (sql, r) =
-				with(remote, driver, false, |d| edited(d.update_row(&table, &cols, &key, &xmin, &changes, write)));
+			let (sql, r) = with(sessions, table.database.as_deref(), false, |d| {
+				edited(d.update_row(&table, &cols, &key, &xmin, &changes, write))
+			});
 			(id, sql, r.map(EditOutput::Updated))
 		}
 		EditCommand::Insert { id, table, cols, values, write } => {
-			let (sql, r) = with(remote, driver, false, |d| edited(d.insert_row(&table, &cols, &values, write)));
+			let (sql, r) = with(sessions, table.database.as_deref(), false, |d| {
+				edited(d.insert_row(&table, &cols, &values, write))
+			});
 			(id, sql, r.map(EditOutput::Inserted))
 		}
 		EditCommand::Delete { id, table, key, xmin, write } => {
-			let (sql, r) = with(remote, driver, false, |d| edited(d.delete_row(&table, &key, &xmin, write)));
+			let (sql, r) =
+				with(sessions, table.database.as_deref(), false, |d| edited(d.delete_row(&table, &key, &xmin, write)));
 			(id, sql, r.map(EditOutput::Deleted))
 		}
 	};
@@ -171,24 +186,23 @@ fn edited<T>(e: Edited<T>) -> (Option<String>, Result<T, DbError>) {
 	(Some(e.sql), e.result)
 }
 
-/// Calls `f` on the connection. A broken connection is dropped; with `retry` it is replaced once and `f` runs again.
+/// Calls `f` on the session for `database`. A broken connection is dropped; with `retry` it is replaced once and `f`
+/// runs again.
 fn with<T>(
-	remote: &Remote,
-	driver: &mut Option<Box<dyn Driver>>,
+	sessions: &mut Sessions,
+	database: Option<&str>,
 	retry: bool,
 	mut f: impl FnMut(&mut dyn Driver) -> (Option<String>, Result<T, DbError>),
 ) -> (Option<String>, Result<T, DbError>) {
 	for attempt in 0..2 {
-		if driver.is_none() {
-			match remote.connect() {
-				Ok(d) => *driver = Some(d),
-				Err(e) => return (None, Err(e)),
-			}
-		}
-		let (sql, r) = f(driver.as_mut().expect("connected").as_mut());
+		let driver = match sessions.session(database) {
+			Ok(d) => d,
+			Err(e) => return (None, Err(e)),
+		};
+		let (sql, r) = f(driver);
 		match r {
 			Err(e) if e.kind == ErrorKind::Connection => {
-				*driver = None;
+				sessions.lose(database);
 				if !(retry && attempt == 0) {
 					return (sql, Err(e));
 				}

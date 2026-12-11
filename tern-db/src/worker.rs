@@ -2,9 +2,9 @@
 //!
 //! The UI sends [`Command`]s and reads [`Event`]s; each event wakes the UI's input wait.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,8 @@ use tern_sdk::Waker;
 use crate::catalog::Catalog;
 use crate::config::Connection;
 use crate::driver::{
-	self, Canceller, Completed, DbError, Driver, ErrorKind, Follow, Message, Page, Remote, Request, Shape, Sink, Target,
+	self, Canceller, Completed, DbError, ErrorKind, Follow, Message, Page, Remote, Request, Sessions, Shape, Sink,
+	Target,
 };
 use crate::export::ExportEvent;
 use crate::rowedit::EditDone;
@@ -39,11 +40,12 @@ pub enum Command {
 	},
 	/// Try the tunnel or the login again.
 	Retry,
-	/// Run a statement (a batch, for SQL Server) in `database`.
+	/// Run a statement (a batch, for SQL Server) in `database`: on the session to it for PostgreSQL, on the one
+	/// session after `USE` for SQL Server.
 	Run {
 		/// The SQL.
 		sql: String,
-		/// The database to run it in (SQL Server); `None` is the connection's own.
+		/// The database to run it in; `None` is the connection's own.
 		database: Option<String>,
 	},
 	/// Fetch the next page of the open cursor.
@@ -84,7 +86,7 @@ pub enum Event {
 	Connected {
 		/// `PostgreSQL 17.2`.
 		version: String,
-		/// Cancels the running statement.
+		/// Cancels the running statement, on whichever session it runs.
 		canceller: Arc<dyn Canceller>,
 		/// What it takes to open more connections to this database.
 		remote: Remote,
@@ -136,7 +138,8 @@ pub fn spawn(
 		.name("worker".to_owned())
 		.spawn(move || {
 			let read_only = AtomicBool::new(conn.read_only);
-			Worker { conn, read_only, commands, events, waker, tunnel: None }.run();
+			Worker { conn, read_only, commands, events, waker, tunnel: None, cancel: Arc::new(Running::default()) }
+				.run();
 		})
 		.expect("spawn the worker thread")
 }
@@ -151,6 +154,26 @@ enum Outcome {
 	Quit,
 }
 
+/// Cancels the statement running now. PostgreSQL has a session per database and a cancel reaches only the session it
+/// was made for, so the worker points this at the session each statement runs on; the UI keeps one handle for the
+/// life of the connection.
+#[derive(Default)]
+struct Running(Mutex<Option<Arc<dyn Canceller>>>);
+
+impl Running {
+	fn set(&self, canceller: Box<dyn Canceller>) {
+		*self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::from(canceller));
+	}
+}
+
+impl Canceller for Running {
+	fn cancel(&self) -> Result<(), DbError> {
+		// Not held across the round trip to the server: the worker may start another statement meanwhile.
+		let session = self.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+		session.map_or(Ok(()), |c| c.cancel())
+	}
+}
+
 struct Worker {
 	conn: Connection,
 	/// Statements run READ ONLY: the connection is configured read-only and has not been unlocked.
@@ -159,6 +182,8 @@ struct Worker {
 	events: Sender<Event>,
 	waker: Option<Waker>,
 	tunnel: Option<Tunnel>,
+	/// What the UI cancels with.
+	cancel: Arc<Running>,
 }
 
 impl Worker {
@@ -172,7 +197,7 @@ impl Worker {
 	}
 
 	fn run(mut self) {
-		let Some(mut driver) = self.connect() else { return };
+		let Some(mut sessions) = self.connect() else { return };
 		let mut next = None;
 		loop {
 			let command = match next.take() {
@@ -183,13 +208,14 @@ impl Worker {
 				},
 			};
 			match command {
-				Command::Run { sql, database } => match self.statement(driver.as_mut(), &sql, database, &mut next) {
+				Command::Run { sql, database } => match self.statement(&mut sessions, &sql, database, &mut next) {
 					Outcome::Continue => {}
 					Outcome::Quit => return,
 					Outcome::Lost => {
-						// The connection broke (or the tunnel died): log in again, then carry on.
-						let Some(d) = self.connect() else { return };
-						driver = d;
+						// The connection broke (or the tunnel died): log in again, then carry on. The other databases'
+						// sessions go with it: they lived on the same connection path.
+						let Some(s) = self.connect() else { return };
+						sessions = s;
 					}
 				},
 				Command::Quit => return,
@@ -199,8 +225,9 @@ impl Worker {
 		}
 	}
 
-	/// The tunnel, the password and the login, until connected. `None`: quit.
-	fn connect(&mut self) -> Option<Box<dyn Driver>> {
+	/// The tunnel, the password and the login, until connected. `None`: quit. Sessions to the other databases of a
+	/// PostgreSQL server open when a statement first runs in one.
+	fn connect(&mut self) -> Option<Sessions> {
 		let mut found = secrets::find_password(&self.conn);
 		for note in std::mem::take(&mut found.notes) {
 			self.send(Event::Notice(note));
@@ -227,10 +254,11 @@ impl Worker {
 						}
 					}
 					let version = driver.server_version().to_owned();
-					let canceller: Arc<dyn Canceller> = Arc::from(driver.canceller());
+					self.cancel.set(driver.canceller());
+					let canceller: Arc<dyn Canceller> = Arc::clone(&self.cancel) as Arc<dyn Canceller>;
 					let remote = Remote { target, password: password.map(|(p, _)| p) };
-					self.send(Event::Connected { version, canceller, remote });
-					return Some(driver);
+					self.send(Event::Connected { version, canceller, remote: remote.clone() });
+					return Some(Sessions::with_first(remote, driver));
 				}
 				Err(e) if e.is_auth() && secrets::needs_password(&self.conn) => {
 					let source = password.take().map(|(_, s)| s);
@@ -323,10 +351,11 @@ impl Worker {
 		}
 	}
 
-	/// Runs one statement. A command that arrived while a cursor was paused is left in `next`.
+	/// Runs one statement on the session for `database`. A command that arrived while a cursor was paused is left in
+	/// `next`.
 	fn statement(
 		&self,
-		driver: &mut dyn Driver,
+		sessions: &mut Sessions,
 		sql: &str,
 		database: Option<String>,
 		next: &mut Option<Command>,
@@ -347,6 +376,22 @@ impl Worker {
 		// set to the display cap at once, so there is no "Load more" on SQL Server (DEC-037).
 		let page_size = if dialect == crate::dialect::Dialect::TSql { DISPLAY_CAP } else { PAGE_SIZE };
 		let request = Request { sql: sql.to_owned(), page_size, read_only, database };
+		let driver = match sessions.session(request.database.as_deref()) {
+			Ok(d) => d,
+			Err(error) => {
+				// No login to that database: a refusal is the statement's answer; a broken route is a lost connection.
+				let lost = error.kind == ErrorKind::Connection;
+				let alive = self.send(Event::Failed { error, took: Duration::ZERO });
+				return if !alive {
+					Outcome::Quit
+				} else if lost {
+					Outcome::Lost
+				} else {
+					Outcome::Continue
+				};
+			}
+		};
+		self.cancel.set(driver.canceller());
 		let mut sink =
 			WorkerSink { worker: self, started: Instant::now(), next: None, gone: false, total: 0, shapes: 0 };
 		let result = driver.execute(&request, &mut sink);
@@ -359,7 +404,15 @@ impl Worker {
 			Ok(_) if abandoned => true,
 			Ok(done) => self.send(Event::Finished(done)),
 			Err(error) => {
-				lost = error.kind == ErrorKind::Connection;
+				if error.kind == ErrorKind::Connection {
+					// The first login's connection going is the whole connection going (log in again). Another
+					// database's session is only dropped: the next statement there logs in to it again.
+					if sessions.is_first(request.database.as_deref()) {
+						lost = true;
+					} else {
+						sessions.lose(request.database.as_deref());
+					}
+				}
 				self.send(Event::Failed { error, took })
 			}
 		};

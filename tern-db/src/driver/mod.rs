@@ -5,12 +5,20 @@
 //! [`Sink`] and the sink says whether to fetch the next one, so "Load more" continues the same portal (or the same
 //! TDS stream) instead of re-running the query. A SQL Server batch can produce several result sets: the sink is
 //! told of each in turn.
+//!
+//! A connection reaches every database of its server, and the engines differ in how. A SQL Server connection
+//! changes database with `USE` (or, on Azure SQL Database, logs in again). A PostgreSQL connection cannot: a
+//! database is a login of its own, so [`Sessions`] keeps one open session per database, each with its own
+//! transaction and session state, and logs in to another with the first login's password (DEC-042).
 
 pub mod mssql;
 pub mod postgres;
 
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
 use crate::catalog::Catalog;
-use crate::config::{Connection, SslMode};
+use crate::config::{Connection, Kind, SslMode};
 use crate::edit::{RowData, TableInfo};
 use crate::value::Value;
 
@@ -112,7 +120,8 @@ pub struct Request {
 	/// Run read-only: in a READ ONLY transaction (PostgreSQL), or in `BEGIN TRAN … ROLLBACK` (SQL Server).
 	pub read_only: bool,
 	/// The database to run in, for an engine whose connection can change database (SQL Server); `None` is the
-	/// connection's own.
+	/// connection's own. A PostgreSQL session is already in its database: [`Sessions`] picks the session, and the
+	/// driver ignores this.
 	pub database: Option<String>,
 }
 
@@ -252,12 +261,13 @@ pub trait Driver: Send {
 	/// Runs one statement, feeding its rows to `sink`.
 	fn execute(&mut self, request: &Request, sink: &mut dyn Sink) -> Result<Completed, DbError>;
 
-	/// Reads the schema catalog of `database` (SQL Server; PostgreSQL has one per connection and ignores it; `None`
-	/// is the connection's own). With `include_system`, the engine's own schemas too.
+	/// Reads the schema catalog of `database` (SQL Server; a PostgreSQL session is in one database and reads that
+	/// one, so the caller picks the session; `None` is the connection's own). With `include_system`, the engine's
+	/// own schemas too.
 	fn load_catalog(&mut self, database: Option<&str>, include_system: bool) -> Result<Catalog, DbError>;
 
-	/// Makes `database` the one this connection works in. A no-op for an engine without that notion, and when it
-	/// already is.
+	/// Makes `database` the one this connection works in. A no-op for an engine without that notion (PostgreSQL),
+	/// and when it already is.
 	fn use_database(&mut self, _database: &str) -> Result<(), DbError> {
 		Ok(())
 	}
@@ -342,7 +352,7 @@ pub struct Target {
 	pub connection: Connection,
 	/// Connect here instead of the configured host and port (the tunnel's local end).
 	pub via: Option<(String, u16)>,
-	/// SQL Server: log in to this database instead of the configured one.
+	/// Log in to this database instead of the configured one.
 	pub database: Option<String>,
 }
 
@@ -393,21 +403,162 @@ impl Remote {
 		connect(&self.target, self.password.as_deref())
 	}
 
-	/// The same remote, logging in to `database` (SQL Server; a no-op for PostgreSQL, which has one per connection).
+	/// The same remote, logging in to `database` with the same password (`None`: the configured one). Neither
+	/// engine asks the person again or looks the password up for another database.
 	#[must_use]
 	pub fn in_database(&self, database: Option<&str>) -> Self {
 		let mut r = self.clone();
-		if self.target.connection.kind == crate::config::Kind::Mssql {
-			r.target.database = database.map(str::to_owned);
-		}
+		r.target.database = database.map(str::to_owned);
 		r
+	}
+
+	/// The database a [`Sessions`] session asked for with `database` works in: PostgreSQL's own (`None` and `""` are
+	/// the configured one), because there a session is one database's; for SQL Server `""`, because its one
+	/// session changes database with `USE`.
+	pub fn session_database<'a>(&'a self, database: Option<&'a str>) -> &'a str {
+		match self.target.connection.kind {
+			Kind::Postgres => database.filter(|d| !d.is_empty()).unwrap_or_else(|| self.target.database()),
+			Kind::Mssql => "",
+		}
+	}
+}
+
+/// The open connections one thread holds to a server. PostgreSQL logs in to one database per connection, so there
+/// is one session per database the thread has worked in, opened the first time it is asked for and kept: each keeps
+/// its own open transaction, `SET`s and temporary tables. SQL Server has one session that changes database
+/// itself. Every login is [`Remote::in_database`], so none asks for a password.
+pub struct Sessions {
+	remote: Remote,
+	open: HashMap<String, Open>,
+}
+
+/// One open session and when it was last asked for.
+struct Open {
+	driver: Box<dyn Driver>,
+	used: Instant,
+}
+
+impl Sessions {
+	/// A thread that holds no session yet.
+	pub fn new(remote: Remote) -> Self {
+		Self { remote, open: HashMap::new() }
+	}
+
+	/// A thread whose first login, to the configured database, is already made.
+	pub fn with_first(remote: Remote, first: Box<dyn Driver>) -> Self {
+		let mut open = HashMap::new();
+		open.insert(remote.session_database(None).to_owned(), Open { driver: first, used: Instant::now() });
+		Self { remote, open }
+	}
+
+	/// What the sessions log in with.
+	pub const fn remote(&self) -> &Remote {
+		&self.remote
+	}
+
+	/// Whether no session is open.
+	pub fn is_empty(&self) -> bool {
+		self.open.is_empty()
+	}
+
+	/// Whether `database` is the session of the first login (the configured database).
+	pub fn is_first(&self, database: Option<&str>) -> bool {
+		self.remote.session_database(database) == self.remote.session_database(None)
+	}
+
+	/// The session for `database` (`None`: the configured one), logged in now if there is none yet.
+	pub fn session(&mut self, database: Option<&str>) -> Result<&mut dyn Driver, DbError> {
+		let key = self.remote.session_database(database);
+		if !self.open.contains_key(key) {
+			let driver = match self.remote.target.connection.kind {
+				Kind::Postgres => self.remote.in_database(Some(key)).connect()?,
+				Kind::Mssql => self.remote.connect()?,
+			};
+			self.open.insert(key.to_owned(), Open { driver, used: Instant::now() });
+		}
+		let open = self.open.get_mut(key).expect("opened above");
+		open.used = Instant::now();
+		Ok(open.driver.as_mut())
+	}
+
+	/// Lets the session for `database` go (it broke).
+	pub fn lose(&mut self, database: Option<&str>) {
+		self.open.remove(self.remote.session_database(database));
+	}
+
+	/// Lets every session go.
+	pub fn clear(&mut self) {
+		self.open.clear();
+	}
+
+	/// Lets go of every session not asked for in the last `idle`.
+	pub fn drop_idle(&mut self, idle: Duration) {
+		self.open.retain(|_, o| o.used.elapsed() < idle);
+	}
+
+	/// How long until the first session to go idle does; `None` with no session open.
+	pub fn next_idle(&self, idle: Duration) -> Option<Duration> {
+		self.open.values().map(|o| idle.saturating_sub(o.used.elapsed())).min()
 	}
 }
 
 /// Opens a connection for `target` with `password`.
 pub fn connect(target: &Target, password: Option<&str>) -> Result<Box<dyn Driver>, DbError> {
 	match target.connection.kind {
-		crate::config::Kind::Postgres => postgres::connect(target, password).map(|d| Box::new(d) as Box<dyn Driver>),
-		crate::config::Kind::Mssql => mssql::connect(target, password).map(|d| Box::new(d) as Box<dyn Driver>),
+		Kind::Postgres => postgres::connect(target, password).map(|d| Box::new(d) as Box<dyn Driver>),
+		Kind::Mssql => mssql::connect(target, password).map(|d| Box::new(d) as Box<dyn Driver>),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn remote(kind: Kind, database: &str) -> Remote {
+		let connection = Connection {
+			name: "t".into(),
+			kind,
+			ssh: None,
+			host: "h".into(),
+			port: 1,
+			database: database.into(),
+			user: "u".into(),
+			read_only: true,
+			sslmode: SslMode::Disable,
+			container: None,
+			instance: None,
+			auth: None,
+			encrypt: None,
+			trust_server_certificate: None,
+			token_command: None,
+		};
+		Remote { target: Target::new(connection, None), password: Some("pw".into()) }
+	}
+
+	#[test]
+	fn a_postgres_session_is_the_database_it_is_asked_for_and_the_configured_one_by_default() {
+		let r = remote(Kind::Postgres, "postgres");
+		assert_eq!(r.session_database(None), "postgres");
+		assert_eq!(r.session_database(Some("")), "postgres");
+		assert_eq!(r.session_database(Some("klods")), "klods");
+		// A login made for another database keeps the password and changes only where it lands.
+		let other = r.in_database(Some("klods"));
+		assert_eq!((other.target.database(), other.password.as_deref()), ("klods", Some("pw")));
+		assert_eq!(r.target.database(), "postgres", "the original is untouched");
+	}
+
+	#[test]
+	fn the_first_login_is_the_session_of_the_configured_database_only() {
+		let r = remote(Kind::Postgres, "postgres");
+		let s = Sessions::new(r);
+		assert!(s.is_first(None) && s.is_first(Some("postgres")) && s.is_first(Some("")));
+		assert!(!s.is_first(Some("klods")));
+	}
+
+	#[test]
+	fn a_sql_server_connection_has_one_session_whatever_database_is_asked_for() {
+		let r = remote(Kind::Mssql, "Lego");
+		assert_eq!((r.session_database(None), r.session_database(Some("Other"))), ("", ""));
+		assert!(Sessions::new(r).is_first(Some("Other")));
 	}
 }

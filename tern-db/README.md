@@ -39,7 +39,7 @@ and exits 2. The window size arrives as TSP resize events. The `db` plugin does 
 ## The window
 
 `tern-db` (or `tern-db open`) opens one window with **every connection from the configuration** in a sidebar, as a data
-source list: connection → schemas → tables and views → columns and indexes. Each connection is a card with a status dot
+source list: connection → databases → schemas → tables and views → columns and indexes. Each connection is a card with a status dot
 (disconnected, connecting, connected, error), a read-only or read-write badge and the ssh alias or `container` marker.
 **Expanding a card connects it** (tunnel, pgpass, keyring, and the password prompt inline in the card); nothing connects
 before. The card's buttons are Reconnect and Disconnect. A click selects a connection (a second click folds it), the chevron
@@ -70,7 +70,8 @@ the sidebar lists what you saved, without a restart.
   schema is read on a second one, which is closed 30 s after the last load or refresh; the next refresh or database
   expansion opens it again. Completion keeps working from the catalogs in memory, and the ssh tunnel stays up while the
   connection is open. An idle connection is therefore one session on the server, and two for a moment while the schema
-  is read.
+  is read. On PostgreSQL that is per database: the statement session of each database a console has run in stays open
+  (see "Databases, schemas and names"), and each database whose schema is read has its own short-lived catalog session.
 * `alt+b` moves the keys between the editor and the sidebar, where ↑↓ walk connections and their schema rows, →/← open and
   close, Enter opens a table or folds a connection.
 
@@ -155,6 +156,35 @@ tern-db                     # the window with every connection, in a Tern pane
 tern-db open 'inventory (db1)'  # the same, with that connection expanded and connected
 ```
 
+### Databases, schemas and names
+
+A connection shows **every database on its server**, as DataGrip does with "All databases": the sidebar goes **databases →
+schemas → tables and views → columns and indexes**, and expanding a database reads its catalog. On PostgreSQL the list is
+`pg_database` without templates, databases that refuse connections and databases the role may not `CONNECT` to; the
+connection's own `database` is the one a new console works in and opens expanded. Nothing else is hidden (the "System"
+toggle is for schemas). A console is bound to a connection **and a database**; the strip shows `console › quartermaster`,
+and the `alt+t` console of a selected database row works in that database. Opening a table from the sidebar goes to a
+console bound to the table's database, never the wrong one: PostgreSQL has no three-part names, so the statement stays
+`SELECT * FROM schema.table LIMIT 500` and the session decides which database it means.
+
+PostgreSQL cannot change database on an open session: a database is a login of its own. tern-db therefore keeps **one
+session per database**, opened the first time a console bound to it runs something, and keeps it.
+
+* **The same password, no prompt.** Logging in to another database reuses the password of the connection's first login,
+  held in memory; it is never asked for again and never looked up again in `~/.pgpass` or the keyring, and the connection's
+  ssh tunnel is the same one. A login the server refuses for that database is that statement's error.
+* **Each database keeps its own session state.** A `SET`, a temporary table, a `SET ROLE` or a session-level advisory
+  lock in one database is still there when you come back to it from another; switching consoles never ends them. (Azure
+  SQL Database logs in again on a switch and starts fresh, which would silently drop that state; see DEC-042 for why this
+  is not done here.)
+* **Cancel** stops the statement on the session it is running on. **Read-only** applies to every database's session alike:
+  every statement is a `READ ONLY` transaction and each login sets `default_transaction_read_only = on`.
+* **Editing and export** use the session of the console's database, because a table's OID means something in one database
+  only; completion uses that database's catalog.
+* **A lost connection** is handled as before: the connection logs in again (tunnel, password) and the other databases'
+  sessions are reopened by the next statement that runs in them. Losing only one database's session drops that session; the
+  next statement there logs in to it again.
+
 ### Read-only
 
 With `read_only = true` (the default) the session is set `default_transaction_read_only = on` and every statement
@@ -224,11 +254,11 @@ The token is cached until its `exp` claim passes (a token without one is fetched
 shown or stored. When `token_command` fails its stderr is shown verbatim, followed by "Run `az login`". The command runs
 through `sh -c` (`cmd /S /C` on Windows).
 
-### Databases, schemas and names
+### Databases and names on SQL Server
 
-A connection's sidebar level is **databases → schemas → tables and views → columns and indexes** (system databases and
-schemas behind the "System" toggle). A console is bound to a connection **and a database**; the strip shows `console ›
-Lego`. `USE` is allowed and tracked; on Azure SQL Database, which cannot switch database, tern-db logs in again to the
+The sidebar and the consoles work as described under "Databases, schemas and names" above (system databases and schemas
+behind the "System" toggle); here one session serves every database. A console strip shows `console › Lego`. `USE` is
+allowed and tracked; on Azure SQL Database, which cannot switch database, tern-db logs in again to the
 other one. Names are written with brackets only when needed (`[Order Details]`, `[Select]`); opening a table from the
 sidebar runs `SELECT TOP 500 * FROM [db].[schema].[table]`. Statements are split on `;` and on **`GO` lines** (`GO` alone
 on its line, optionally `GO 5`, outside strings, comments and brackets). Ctrl+Enter runs the statement under the caret
@@ -446,11 +476,11 @@ open it too. The first launch of a connection opens one, `console`.
 
 ### Schema sidebar
 
-Schemas, then tables, views and materialized views, then each one's columns (type, `not null`, default, `PK`) and
+Databases (expanding one reads its schemas; see "Databases, schemas and names"), then schemas, then tables, views and materialized views, then each one's columns (type, `not null`, default, `PK`) and
 indexes. Click folds and unfolds; double-click or Enter on a table or view opens it in a new result tab (see "Opening a table"); on a column
 it inserts the name. The field under the list holds the selected object's
 fully quoted name, with a copy button. `pg_catalog` and `information_schema` are hidden until you press System.
-The catalog is read on a connection of its own (so it works while a cursor is open) and again after any
+The catalog is read on a connection of its own (so it works while a cursor is open; on PostgreSQL one per database) and again after any
 `CREATE`, `ALTER`, `DROP` or `COMMENT` succeeds. Names that need quotes (`"Sets"`, `"SetNum"`) are inserted quoted.
 It is a `list`, not Tern's `tree`: the tree reports only chevron toggles, so a double-click never reaches the
 program (DEC-009).
@@ -572,7 +602,7 @@ The integration tests need a PostgreSQL and are ignored by default:
 podman run -d --rm --name tdb-pg -e POSTGRES_PASSWORD=secret -e POSTGRES_USER=test -e POSTGRES_DB=test \
     -p 127.0.0.1::5432 docker.io/library/postgres:17
 TERN_DB_TEST_PORT=$(podman port tdb-pg 5432/tcp | cut -d: -f2) TERN_DB_TEST_PASSWORD=secret \
-    TERN_DB_TEST_USER=test TERN_DB_TEST_DB=test cargo test --test postgres --test rowedit -- --ignored
+    TERN_DB_TEST_USER=test TERN_DB_TEST_DB=test cargo test --test postgres --test rowedit --test databases -- --ignored
 podman rm -f tdb-pg
 ```
 
@@ -661,6 +691,6 @@ harness delivers Ctrl chords with the `meta` modifier; tern-db accepts either.
 | `src/app/rows.rs`, `src/app/card.rs` | the row card: state and keys; its view |
 | `src/app.rs`, `src/app/view.rs`, `src/textbuf.rs` | the TSP screen (state, view) and the text model behind its fields |
 | `../plugins/db/` | the Luau window plugin (`db`) |
-| `tests/postgres.rs`, `tests/rowedit.rs` | integration tests |
+| `tests/postgres.rs`, `tests/rowedit.rs`, `tests/databases.rs`, `tests/sessions.rs` | integration tests (`databases.rs`: every database of a server, one session each) |
 
 `tern-sdk` is pinned by git revision in `Cargo.toml` (`ee7f1fd`).

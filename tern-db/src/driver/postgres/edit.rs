@@ -195,7 +195,7 @@ impl PgDriver {
 		};
 		Ok(TableInfo {
 			oid,
-			database: None,
+			database: Some(self.database.clone()),
 			schema: rel.get(0),
 			name: rel.get(1),
 			kind,

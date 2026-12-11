@@ -1,4 +1,5 @@
-//! The PostgreSQL driver: the sync `postgres` crate over rustls.
+//! The PostgreSQL driver: the sync `postgres` crate over rustls. A connection is one database's: another database is
+//! another login (see [`super::Sessions`]).
 //!
 //! Every statement runs in its own transaction (READ ONLY on a read-only connection) so that its portal
 //! stays open between pages; the transaction commits when the portal is exhausted or when the person moves
@@ -34,6 +35,8 @@ mod edit;
 pub struct PgDriver {
 	client: Client,
 	version: String,
+	/// `current_database()`: the one this session is logged in to.
+	database: String,
 	tls: Option<MakeRustlsConnect>,
 }
 
@@ -90,7 +93,7 @@ fn tls_connector() -> MakeRustlsConnect {
 	MakeRustlsConnect::new(config)
 }
 
-/// Connects to `target`. `password` is tried as given; `None` connects without one.
+/// Connects to `target`, to its [`Target::database`]. `password` is tried as given; `None` connects without one.
 pub fn connect(target: &Target, password: Option<&str>) -> Result<PgDriver, DbError> {
 	let conn = &target.connection;
 	let (host, port) = target.dial();
@@ -98,7 +101,7 @@ pub fn connect(target: &Target, password: Option<&str>) -> Result<PgDriver, DbEr
 	cfg.host(host)
 		.port(port)
 		.user(&conn.user)
-		.dbname(&conn.database)
+		.dbname(target.database())
 		.application_name("tern-db")
 		.connect_timeout(Duration::from_secs(10));
 	if let Some(pw) = password {
@@ -121,12 +124,12 @@ pub fn connect(target: &Target, password: Option<&str>) -> Result<PgDriver, DbEr
 		}
 	};
 	let mut client = client.map_err(|e| db_error(&e))?;
-	let version = client
-		.query_one("SELECT current_setting('server_version')", &[])
-		.map_err(|e| db_error(&e))?
-		.get::<_, String>(0);
+	let first = client
+		.query_one("SELECT current_setting('server_version'), current_database()::text", &[])
+		.map_err(|e| db_error(&e))?;
+	let (version, database) = (first.get::<_, String>(0), first.get::<_, String>(1));
 	let version = format!("PostgreSQL {}", version.split_whitespace().next().unwrap_or(&version));
-	Ok(PgDriver { client, version, tls })
+	Ok(PgDriver { client, version, database, tls })
 }
 
 /// Flattens an error and its sources: `error connecting to server: Connection refused (os error 111)`.
@@ -575,7 +578,8 @@ fn load_catalog(client: &mut Client, include_system: bool) -> Result<Catalog, Db
 		.map_err(e)?;
 	for r in &idx_rows {
 		let oid: i64 = r.get(0);
-		let def: String = r.get(4);
+		// NULL: the index was dropped after the query began (`pg_get_indexdef` looks it up afresh).
+		let Some(def) = r.get::<_, Option<String>>(4) else { continue };
 		if let Some(&(si, ri)) = by_oid.get(&oid) {
 			schemas[si].relations[ri].indexes.push(Index {
 				name: r.get(1),
@@ -585,8 +589,29 @@ fn load_catalog(client: &mut Client, include_system: bool) -> Result<Catalog, Db
 			});
 		}
 	}
-	let search_path: Vec<String> = client.query_one("SELECT current_schemas(false)::text[]", &[]).map_err(e)?.get(0);
-	Ok(Catalog { dialect: Dialect::Postgres, database: None, databases: Vec::new(), schemas, search_path })
+	let here = client.query_one("SELECT current_database()::text, current_schemas(false)::text[]", &[]).map_err(e)?;
+	// Every database the login can connect to, which is what it can open from the sidebar: templates are never
+	// listed, and one that refuses connections or this role could not log in to would only fail when opened. The one
+	// this session is in is always there. The privilege is asked by OID: by name it raises an error for a database
+	// dropped after the query began, by OID it answers NULL.
+	let databases: Vec<String> = client
+		.query(
+			"SELECT datname::text FROM pg_database \
+			 WHERE (NOT datistemplate AND datallowconn AND has_database_privilege(oid, 'CONNECT')) \
+			   OR datname = current_database() ORDER BY 1",
+			&[],
+		)
+		.map_err(e)?
+		.iter()
+		.map(|r| r.get(0))
+		.collect();
+	Ok(Catalog {
+		dialect: Dialect::Postgres,
+		database: Some(here.get(0)),
+		databases,
+		schemas,
+		search_path: here.get(1),
+	})
 }
 
 struct PgCanceller {

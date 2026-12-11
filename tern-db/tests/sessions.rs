@@ -1,4 +1,5 @@
-//! How many server sessions a connection holds: the catalog thread lets its session go when it is idle (DEC-041).
+//! How many server sessions a connection holds: the catalog thread lets its session go when it is idle (DEC-041), and
+//! on PostgreSQL each database it has read has a session of its own that goes idle on its own clock (DEC-042).
 //! Ignored by default; needs the same servers as `tests/postgres.rs` and `tests/mssql.rs` (see their headers). The
 //! idle time is shortened to 2 s here; the window's own is 30 s (`meta::IDLE`).
 
@@ -123,4 +124,62 @@ fn sql_server_catalog_session_is_closed_when_idle() {
 		mssql(),
 		"SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE is_user_process = 1 AND login_name = SUSER_SNAME() AND session_id <> @@SPID",
 	);
+}
+
+/// How many sessions `database` has open for the test's role, counted by a connection to the default database.
+fn sessions_in(observer: &mut dyn Driver, database: &str) -> i64 {
+	scalar(
+		observer,
+		&format!(
+			"SELECT count(*) FROM pg_stat_activity WHERE usename = current_user AND datname = '{database}' AND pid <> pg_backend_pid()"
+		),
+	)
+}
+
+#[test]
+#[ignore = "needs a PostgreSQL: see tests/postgres.rs"]
+fn postgres_catalog_sessions_go_idle_one_database_at_a_time() {
+	let mut remote = postgres();
+	let (a, b) = (format!("tdb_idle_a_{}", std::process::id()), format!("tdb_idle_b_{}", std::process::id()));
+	// Both look from the `postgres` database: the other test counts the sessions in the configured one.
+	let mut observer = remote.in_database(Some("postgres")).connect().expect("observer");
+	let mut admin = postgres::Config::new()
+		.host("127.0.0.1")
+		.port(remote.target.connection.port)
+		.user(&remote.target.connection.user)
+		.password(remote.password.clone().unwrap())
+		.dbname("postgres")
+		.ssl_mode(postgres::config::SslMode::Disable)
+		.connect(postgres::NoTls)
+		.expect("admin");
+	for db in [&a, &b] {
+		admin.batch_execute(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)")).unwrap();
+		admin.batch_execute(&format!("CREATE DATABASE {db}")).unwrap();
+	}
+	// The connection's own database is `a`.
+	remote.target.connection.database = a.clone();
+	let (tx, rx) = channel();
+	let commands = meta::spawn_with(remote, tx, None, IDLE);
+	next_catalog(&rx);
+	commands.send(MetaCommand::Refresh { system: false, database: Some(b.clone()) }).unwrap();
+	next_catalog(&rx);
+	assert_eq!(
+		(sessions_in(observer.as_mut(), &a), sessions_in(observer.as_mut(), &b)),
+		(1, 1),
+		"one per database read"
+	);
+	// `a` is read again (by name this time: it is the same session as the connection's own) while `b` is left alone:
+	// only `b` goes idle.
+	std::thread::sleep(Duration::from_millis(1200));
+	commands.send(MetaCommand::Refresh { system: false, database: Some(a.clone()) }).unwrap();
+	next_catalog(&rx);
+	std::thread::sleep(Duration::from_millis(1300));
+	assert_eq!(sessions_in(observer.as_mut(), &b), 0, "the database nobody asked for again lets its session go");
+	assert_eq!(sessions_in(observer.as_mut(), &a), 1, "the one that was read again keeps its session");
+	std::thread::sleep(IDLE);
+	assert_eq!(sessions_in(observer.as_mut(), &a), 0, "and then goes idle too");
+	drop(commands);
+	for db in [&a, &b] {
+		let _ = admin.batch_execute(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"));
+	}
 }

@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "tern-db"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "clap",
  "dirs",

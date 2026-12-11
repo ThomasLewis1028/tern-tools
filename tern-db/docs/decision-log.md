@@ -1034,3 +1034,49 @@ pay a login every time; a longer idle time - rejected: the point is to be gone w
 
 **Consequences:** the first refresh after an idle period includes a login (and the Entra token command on Azure, which
 caches its token).
+
+## DEC-042 - A PostgreSQL connection shows every database, one session per database
+
+**Date:** 2026-12-11
+**Status:** Decided
+
+A PostgreSQL connection now lists every database on its server in the sidebar, as DataGrip does with "All databases":
+databases → schemas → tables and views → columns and indexes, the shape SQL Server has had since DEC-031. The catalog reports
+`current_database()` and `SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn AND
+has_database_privilege(oid, 'CONNECT')` (the session's own database always included; the privilege is asked by OID because by name it raises an error for a database dropped mid-query). A console is bound to a database,
+as on SQL Server, and a table opened from the sidebar runs in a console bound to its database.
+
+PostgreSQL cannot change database on an open session, so each database a thread works in gets **a session of its own, opened
+the first time it is asked for and kept** (`driver::Sessions`, one per thread, keyed by database name): the worker for a
+console's statements, the catalog thread for the catalogs it reads (each idle session closes after `meta::IDLE`, DEC-041), and
+the editing thread for describing and writing rows (an OID is per database). Every login after the first is
+`Remote::in_database`: the first login's password, held in memory, is reused; there is no prompt and no new keyring or
+`~/.pgpass` lookup. A cancel reaches the session that is running the statement (the UI holds one handle that the worker points
+at the session of each statement). `read_only` applies to every session, since each login sets
+`default_transaction_read_only` and each statement is a READ ONLY transaction. SQL Server is unchanged: one session, `USE`.
+
+**Why:** the real use is one server with one database per app, logged in as one role. Today that takes one connection entry
+per database, each with its own sidebar, console files and keyring entry. Keeping the sessions (rather than moving one) means
+a `SET`, a temporary table, a `SET ROLE` or a session-level advisory lock in one database is still there after a visit to
+another.
+
+**Alternatives considered:**
+- *Log in again when the console's database changes, as Azure SQL Database does (`mssql::use_database` on error 40508):*
+  rejected. It ends the session silently, so session state (`SET`, temporary tables, locks, anything a statement left open)
+  vanishes without a word when someone clicks a table in another database. Azure has no choice; PostgreSQL does.
+- *One connection entry per database (what has to be done today):* rejected for the reasons above; it stays possible and is
+  unchanged.
+- *Three-part names (`db.schema.table`) so one session can address every database:* not possible. PostgreSQL accepts
+  `db.schema.table` only when `db` is the database the session is in; there are no cross-database queries. The statement the
+  sidebar generates therefore stays `schema.table`, and the console's database decides what it means.
+- *A password lookup (keyring or `~/.pgpass`) per database:* rejected. The role and password are the connection's; a second
+  lookup could only disagree with the login that already worked, or prompt.
+
+**Consequences:** a connection can hold one statement session per database it has run in, plus a catalog session per database
+it is reading, so a server with a low `max_connections` sees more sessions than before (they cost nothing until a console
+uses the database). Only a role that can `CONNECT` to a database can open it; one the server refuses at login shows that
+error for the statement or catalog that asked. When the connection is lost, the first login is remade as before and the other
+databases' sessions are reopened by the next statement in them; a session of another database that breaks on its own is
+dropped alone. The editing thread's `Describe` now carries the database, and the table cache is keyed by database and OID
+(an OID such as the first user table's is the same number in many databases); SQL Server's `Describe` also moves its one
+session to the database first, which it did not before.

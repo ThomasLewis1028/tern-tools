@@ -172,9 +172,11 @@ impl App {
 			return;
 		};
 		self.rows.card = Some(card);
-		match self.link.table_cache.get(&oid).cloned() {
+		// The OID is the one of the database the console's statement ran in.
+		let database = self.link.database_of(self.consoles.list[self.consoles.active].database.as_deref());
+		match self.link.table_cache.get(&(database.clone().unwrap_or_default(), oid)).cloned() {
 			Some(info) => self.continue_card(&info),
-			None => self.send_edit(EditCommand::Describe { id: req, oid }),
+			None => self.send_edit(EditCommand::Describe { id: req, database, oid }),
 		}
 	}
 
@@ -227,7 +229,7 @@ impl App {
 			self.hist_sel = 0;
 		}
 		if let Ok(EditOutput::Described(t)) = &d.result {
-			self.link.table_cache.insert(t.oid, Arc::clone(t));
+			self.link.table_cache.insert((t.database.clone().unwrap_or_default(), t.oid), Arc::clone(t));
 		}
 		// The answer belongs to whichever tab of whichever console asked, showing or not.
 		let Some((console, tab)) = self.owner_of_req(d.id) else { return };

@@ -500,6 +500,32 @@ fn an_export_streams_every_row_as_csv_client_side() {
 
 #[test]
 #[ignore = "needs a SQL Server: see the module docs"]
+fn the_editing_thread_describes_a_table_in_its_own_database_from_a_session_that_logged_in_elsewhere() {
+	use tern_db::driver::{Remote, Sessions};
+	use tern_db::rowedit::{self, EditCommand, EditOutput};
+	let oid = source_of(rw().as_mut(), "dbo.Sets").oid;
+	// The editing thread's one SQL Server session logs in to the login's default database (master), not TdbTest.
+	let remote = Remote { target: Target::new(conn(false), None), password: Some(env("TERN_DB_MSSQL_PASSWORD")) };
+	let mut sessions = Sessions::new(remote);
+	let describe = |s: &mut Sessions, database: Option<&str>| {
+		rowedit::run(s, EditCommand::Describe { id: 1, database: database.map(str::to_owned), oid }).result
+	};
+	match describe(&mut sessions, Some("TdbTest")) {
+		Ok(EditOutput::Described(t)) => assert_eq!((t.schema.as_str(), t.name.as_str()), ("dbo", "Sets")),
+		Ok(_) => panic!("Describe answered with something else"),
+		Err(e) => panic!("describe in TdbTest: {e}"),
+	}
+	// The same OID read from master is not that table: naming the database is what makes it right.
+	let mut fresh =
+		Sessions::new(Remote { target: Target::new(conn(false), None), password: Some(env("TERN_DB_MSSQL_PASSWORD")) });
+	assert!(
+		!matches!(describe(&mut fresh, None), Ok(EditOutput::Described(t)) if t.name == "Sets"),
+		"without the database the OID must not resolve to TdbTest's table"
+	);
+}
+
+#[test]
+#[ignore = "needs a SQL Server: see the module docs"]
 fn use_is_tracked_and_a_console_can_work_in_another_database() {
 	let mut d = rw();
 	let (_, done) = run(d.as_mut(), "USE master", false, "TdbTest").unwrap();
