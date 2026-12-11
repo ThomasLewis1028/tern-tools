@@ -24,20 +24,21 @@ first that runs `tern-db --version`:
 
 1. your login shell's `PATH`
 2. `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin` on Windows; `$CARGO_HOME/bin` when that is set)
-3. the copy the plugin downloaded, in its data folder (`<Tern state>/plugin-data/db/bin/<version>/`)
+3. the copy the plugin downloaded, in its data folder (`<Tern state>/plugin-data/db/bin/<archive hash>/`)
 4. the checkout's `target/release`, for development with `tern plugin link`
 
 When none exists, every command offers **Download tern-db** instead of failing, and carries on with what you asked for
 once it is installed. The download:
 
-* asks the GitHub API for the repository's newest release whose tag starts `tern-db-v` (pre-releases are skipped), one
-  request per command and never in the background;
-* picks the archive for your OS and CPU, downloads it and the release's `SHA256SUMS` with `curl`, and compares
-  the archive's SHA-256 with the one listed. A mismatch deletes the file and reports both sums; nothing is installed;
-* unpacks it with `tar`, marks it executable, runs `--version` to see that it works here, and records the version.
+* downloads the unversioned archive for your OS and CPU (`tern-db-<target>.tar.gz` or `.zip`) and `SHA256SUMS` from
+  `https://github.com/ThomasLewis1028/tern-tools/releases/latest/download/` with `curl`. These are plain github.com
+  downloads: **no call to the GitHub API**, so the 60-requests-an-hour limit per IP does not apply (offices share it);
+* compares the archive's SHA-256 with the one listed. A mismatch deletes the file and reports both sums; nothing is
+  installed;
+* unpacks it with `tar`, marks it executable, runs `--version` to see that it works here and which version it is, and
+  records that.
 
-Progress and errors show as toasts. A GitHub rate limit (60 unauthenticated API requests an hour per address) says when
-it lifts. Releases are built for:
+Progress and errors show as toasts. Releases are built for:
 
 | OS | CPU | Asset |
 |---|---|---|
@@ -49,13 +50,17 @@ Needs `curl` and `tar` on the machine (Linux and macOS have them; Windows 10 and
 `System32`, which the plugin uses by full path), plus `sha256sum` or `shasum` (Unix) or `certutil` (Windows).
 For another OS or CPU, build it: `cargo install --git https://github.com/ThomasLewis1028/tern-tools tern-db`.
 
-**Update tern-db** compares the newest release with the downloaded copy and replaces it when newer, keeping nothing of
-the old one. When the `tern-db` in use is not the downloaded copy (one on your `PATH`, from cargo, or the checkout's), it
+**Update tern-db** reads the newest version from the redirect of `https://github.com/ThomasLewis1028/tern-tools/releases/latest`
+(headers only, still no API) and replaces the downloaded copy when that is newer, keeping nothing of the old one. Only if
+that release is not a tern-db one (or has no unversioned assets, as releases before 0.1.2 do not) does the plugin use the
+REST API: `gh api` first when `gh` is installed and logged in, else anonymously, where a rate limit is reported with the
+time it lifts. When the `tern-db` in use is not the downloaded copy (one on your `PATH`, from cargo, or the checkout's), it
 says so and leaves it alone: update that one the way you installed it. Tabs that are already open keep running the
 version they started with.
 
 What the download trusts, and what it does not protect against, is in
-[DEC-005](../../docs/decision-log.md#dec-005---the-db-plugin-downloads-tern-db-from-github-and-checks-it-against-the-releases-sums).
+[DEC-005](../../docs/decision-log.md#dec-005---the-db-plugin-downloads-tern-db-from-github-and-checks-it-against-the-releases-sums) and
+[DEC-006](../../docs/decision-log.md#dec-006---the-db-plugin-downloads-from-githubcom-urls-not-the-rest-api).
 
 ## Connections
 
@@ -65,5 +70,6 @@ Tern starts there.
 
 ## For tests
 
-`TERN_DB_GITHUB_API`, set in Tern's environment, replaces `https://api.github.com` and lets assets come over plain http,
-so a local stand-in server can play GitHub. Nothing else reads it.
+`TERN_DB_GITHUB_API` (replaces `https://api.github.com`) and `TERN_DB_GITHUB_WEB` (replaces `https://github.com`), set in
+Tern's environment, let a local stand-in server play GitHub over plain http. Either one also skips `gh`. Nothing else reads
+them.

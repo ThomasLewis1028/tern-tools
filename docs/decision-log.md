@@ -139,7 +139,7 @@ run locally in containers. A version bump in `tern-db/Cargo.toml` needs a `cargo
 ## DEC-005 - The db plugin downloads tern-db from GitHub and checks it against the release's sums
 
 **Date:** 2026-12-11
-**Status:** Decided
+**Status:** Decided; the "one request to the REST API" part is superseded by DEC-006
 
 Tern's Install box copies a plugin folder and nothing else, so the `db` plugin (0.2.0) gets the `tern-db` binary itself.
 It looks for one on the login shell's `PATH`, in `~/.cargo/bin`, in its own downloaded copy
@@ -183,3 +183,44 @@ extracted, only after the check, and only a copy under its own data folder.
 checks; nothing else reads it. No download exists for platforms DEC-004 does not build, and the plugin says so with the
 `cargo install` line. Unauthenticated GitHub API use is limited to 60 requests an hour per address, which a shared office
 IP can exhaust; the message says when it lifts.
+
+## DEC-006 - The db plugin downloads from github.com URLs, not the REST API
+
+**Date:** 2026-12-11
+**Status:** Decided (supersedes the API use in DEC-005)
+
+Thomas's first real "Download tern-db" failed with "GitHub's API rate limit is used up". The unauthenticated REST API
+allows 60 requests an hour per IP, and that budget is shared by everything behind one NAT, so an office would hit it too.
+The normal path no longer calls `api.github.com` at all.
+
+* **Release workflow:** each tern-db release also publishes unversioned copies of its archives, `tern-db-<target>.tar.gz`
+  or `.zip`, next to the versioned ones, all listed in the one `SHA256SUMS`. That gives a fixed URL per platform:
+  `https://github.com/ThomasLewis1028/tern-tools/releases/latest/download/tern-db-<target>.<ext>` and
+  `.../latest/download/SHA256SUMS`. `latest` is the release carrying GitHub's Latest badge; the plugin releases are
+  created with `--latest=false` and tern-db releases with `--latest`, so it always means the newest tern-db.
+* **Download:** `curl` fetches `SHA256SUMS` and the unversioned archive from those URLs (github.com web and CDN downloads
+  have no 60/h limit), the SHA-256 is checked as before, the archive is unpacked into `bin/<first 12 hex of its hash>/`
+  and `tern-db --version` says which version it is; that is what `tern.kv` records. The version is not known in advance
+  any more, so the directory is named by the hash.
+* **Update:** the newest version is read from the redirect of `https://github.com/ThomasLewis1028/tern-tools/releases/latest`
+  (`curl --head`, not followed; the `location` header ends in `/releases/tag/tern-db-v<x.y.z>`). Newer than the
+  downloaded copy: download as above. Not newer: "up to date", with no download.
+* **Fallback to the REST API**, only when the web path cannot answer: the redirect names a tag that is not `tern-db-v…`
+  (someone forgot `--latest=false`), or `latest/download/SHA256SUMS` is a 404 for the same reason. Then the plugin uses the
+  versioned assets from `GET /repos/…/releases` as in DEC-005: through `gh api` first when `gh` is installed and
+  `gh auth status` succeeds (5000 an hour), else anonymously, with the rate-limit message. A network failure is not a
+  reason to fall back; it is reported.
+
+**Trust model:** unchanged from DEC-005 (github.com over https, checksum from the same release). One difference: the
+version is no longer pinned before the download. A release published between the sums download and the archive download
+fails the checksum and nothing is installed; retrying works. The `gh` fallback uses the user's own GitHub login for a
+read-only listing of public releases; nothing is sent beyond that.
+
+**Alternatives considered:** Asking the user for a token - rejected: the point is a zero-setup first run. Hosting the
+binaries elsewhere - rejected: one more thing to run and trust. Keeping the API and only improving the message -
+rejected: the failure is the normal path for shared IPs.
+
+**Consequences:** Releases made before this change (tern-db 0.1.1 and earlier) have no unversioned assets, so against
+them the download falls back to the API; it works again from the first release built with this workflow. `TERN_DB_GITHUB_WEB`
+(tests only, beside `TERN_DB_GITHUB_API`) points the web URLs at a stand-in server and allows plain http; either variable
+set also skips `gh`.

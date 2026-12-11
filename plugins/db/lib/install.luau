@@ -2,13 +2,21 @@
 -- Finds the tern-db binary, and fetches it from GitHub when there is none.
 --
 -- Lookup order: the login shell's PATH, ~/.cargo/bin, the copy this plugin downloaded into
--- <plugin data>/bin/<version>/, the checkout's target/release. A download is the newest GitHub release whose tag starts
--- `tern-db-v`: one API request, the archive for this OS and CPU through curl, its SHA-256 checked against the release's
--- SHA256SUMS, then extracted with tar. Everything is asynchronous: each step is a callback that hands its fresh `cx`
--- to the next, because a `cx` lives only as long as the call that received it.
+-- <plugin data>/bin/<archive hash>/, the checkout's target/release.
 --
--- Tests only: TERN_DB_GITHUB_API replaces https://api.github.com (a local server then also serves the assets over
--- plain http). Nothing else reads it.
+-- The download never uses api.github.com (60 unauthenticated requests an hour per IP, shared by everyone behind one
+-- NAT). Releases publish each archive under a fixed unversioned name, so curl fetches
+-- https://github.com/<repo>/releases/latest/download/SHA256SUMS and .../tern-db-<target>.<tar.gz|zip>: ordinary
+-- github.com downloads. The SHA-256 is checked against the sums file, the archive is unpacked with tar and
+-- `--version` tells which version it is. "Latest" is the release with the Latest badge; plugin releases are
+-- created with --latest=false, so it is the newest tern-db.
+-- Update reads the newest version from the redirect of https://github.com/<repo>/releases/latest (curl, headers only).
+-- Only when that is not a tern-db tag (or the unversioned assets are missing, a 404) does it fall back to the REST
+-- API: `gh api` when gh is installed and logged in (5000 requests an hour), else anonymously, with a clear message
+-- for GitHub's rate limit.
+--
+-- Tests only: TERN_DB_GITHUB_API replaces https://api.github.com and TERN_DB_GITHUB_WEB replaces https://github.com
+-- (a local server then plays GitHub over plain http). Nothing else reads them.
 
 local install = {}
 
@@ -19,7 +27,7 @@ local SEP = if WINDOWS then "\\" else "/"
 local REPO = "ThomasLewis1028/tern-tools"
 local TAG_PREFIX = "tern-db-v"
 local API = "https://api.github.com"
-local DOWNLOAD_PREFIX = "https://github.com/" .. REPO .. "/releases/download/"
+local WEB = "https://github.com"
 
 local VERSION_TIMEOUT_MS = 5000
 local API_TIMEOUT_MS = 15000
@@ -36,12 +44,25 @@ local function join(...): string
 	return table.concat({ ... }, SEP)
 end
 
-local function api_override(): string?
-	local url = tern.getenv("TERN_DB_GITHUB_API")
+local function env_url(name: string): string?
+	local url = tern.getenv(name)
 	if url and url ~= "" then
 		return (url:gsub("/+$", ""))
 	end
 	return nil
+end
+
+local function api_override(): string?
+	return env_url("TERN_DB_GITHUB_API")
+end
+
+local function web_base(): string
+	return env_url("TERN_DB_GITHUB_WEB") or WEB
+end
+
+-- True when a test server stands in for GitHub: plain http is then allowed and addresses are not checked.
+local function testing(): boolean
+	return api_override() ~= nil or env_url("TERN_DB_GITHUB_WEB") ~= nil
 end
 
 local function wipe(path: string)
@@ -209,70 +230,132 @@ local function refusal(r): string
 	return "GitHub's API rate limit is used up. Try again later."
 end
 
--- One request: cb(release, err, cx), where release = { version, tag, assets = { [name] = { url, size } } } for the
--- newest published tern-db release, found in the repository's latest releases.
-local function latest(cx, cb)
-	local base = api_override() or API
-	local url = base .. "/repos/" .. REPO .. "/releases?per_page=" .. RELEASES_PER_PAGE
-	local opts = {
-		headers = { Accept = "application/vnd.github+json", ["X-GitHub-Api-Version"] = "2022-11-28", ["User-Agent"] = "tern-db-plugin" },
-		timeout_ms = API_TIMEOUT_MS,
-	}
-	local ok, err = pcall(tern.fetch, url, opts, function(r, cx2)
-		if r.error then
-			cb(nil, "Could not reach GitHub: " .. tostring(r.error), cx2)
-			return
-		end
-		if r.status == 403 or r.status == 429 then
-			cb(nil, refusal(r), cx2)
-			return
-		end
-		if r.status ~= 200 then
-			cb(nil, "GitHub answered " .. tostring(r.status) .. " for the release list.", cx2)
-			return
-		end
-		local decoded, releases = pcall(tern.json.decode, r.body)
-		if not decoded or type(releases) ~= "table" then
-			cb(nil, "GitHub's release list was not JSON.", cx2)
-			return
-		end
-		local best, best_version = nil, nil
-		for _, rel in releases do
-			local tag = if type(rel) == "table" then rel.tag_name else nil
-			if type(tag) == "string" and tag:sub(1, #TAG_PREFIX) == TAG_PREFIX and not rel.draft and not rel.prerelease then
-				local text = tag:sub(#TAG_PREFIX + 1)
-				local parsed = parse_version(text)
-				if parsed and (not best_version or compare(parsed, best_version) > 0) then
-					best, best_version = { version = text, tag = tag, assets = {} }, parsed
-					for _, asset in rel.assets or {} do
-						if type(asset.name) == "string" and type(asset.browser_download_url) == "string" then
-							best.assets[asset.name] = { url = asset.browser_download_url, size = tonumber(asset.size) }
-						end
+-- The newest published tern-db release in a /releases list: { version, tag, assets = { [name] = { url, size } } },
+-- or nil and why.
+local function parse_releases(body: string): (any, string?)
+	local decoded, releases = pcall(tern.json.decode, body)
+	if not decoded or type(releases) ~= "table" then
+		return nil, "GitHub's release list was not JSON."
+	end
+	local best, best_version = nil, nil
+	for _, rel in releases do
+		local tag = if type(rel) == "table" then rel.tag_name else nil
+		if type(tag) == "string" and tag:sub(1, #TAG_PREFIX) == TAG_PREFIX and not rel.draft and not rel.prerelease then
+			local text = tag:sub(#TAG_PREFIX + 1)
+			local parsed = parse_version(text)
+			if parsed and (not best_version or compare(parsed, best_version) > 0) then
+				best, best_version = { version = text, tag = tag, assets = {} }, parsed
+				for _, asset in rel.assets or {} do
+					if type(asset.name) == "string" and type(asset.browser_download_url) == "string" then
+						best.assets[asset.name] = { url = asset.browser_download_url, size = tonumber(asset.size) }
 					end
 				end
 			end
 		end
-		if not best then
-			cb(nil, "No tern-db release is published at github.com/" .. REPO .. " yet.", cx2)
+	end
+	if not best then
+		return nil, "No tern-db release is published at github.com/" .. REPO .. " yet."
+	end
+	return best, nil
+end
+
+-- The fallback when the web download cannot say: the REST API. `gh api` first when gh is installed and logged in
+-- (5000 requests an hour); else one anonymous request. cb(release, err, cx), where release is as parse_releases'.
+local function latest_api(cx, cb)
+	local path = "/repos/" .. REPO .. "/releases?per_page=" .. RELEASES_PER_PAGE
+	local function anonymous(cx1)
+		local url = (api_override() or API) .. path
+		local opts = {
+			headers = { Accept = "application/vnd.github+json", ["X-GitHub-Api-Version"] = "2022-11-28", ["User-Agent"] = "tern-db-plugin" },
+			timeout_ms = API_TIMEOUT_MS,
+		}
+		local ok, err = pcall(tern.fetch, url, opts, function(r, cx2)
+			if r.error then
+				cb(nil, "Could not reach GitHub: " .. tostring(r.error), cx2)
+				return
+			end
+			if r.status == 403 or r.status == 429 then
+				cb(nil, refusal(r), cx2)
+				return
+			end
+			if r.status ~= 200 then
+				cb(nil, "GitHub answered " .. tostring(r.status) .. " for the release list.", cx2)
+				return
+			end
+			local release, why = parse_releases(r.body)
+			cb(release, why, cx2)
+		end)
+		if not ok then
+			cb(nil, "Could not ask GitHub: " .. tostring(err), cx1)
+		end
+	end
+	if testing() then
+		anonymous(cx)
+		return
+	end
+	exec(cx, { "gh", "auth", "status" }, { timeout_ms = 10000 }, function(auth, cx2)
+		if not auth or auth.status ~= 0 then
+			anonymous(cx2)
 			return
 		end
-		cb(best, nil, cx2)
+		exec(cx2, { "gh", "api", path }, { timeout_ms = 20000 }, function(res, cx3)
+			local release = if res and res.status == 0 then parse_releases(res.stdout) else nil
+			if release then
+				cb(release, nil, cx3)
+			else
+				anonymous(cx3)
+			end
+		end)
 	end)
-	if not ok then
-		cb(nil, "Could not ask GitHub: " .. tostring(err), cx)
+end
+
+-- The newest tern-db version without the API: the redirect of github.com/<repo>/releases/latest names the tag of the
+-- release with the Latest badge. curl asks for the headers only and does not follow it.
+-- cb(version, fallback, err, cx): a version; or fallback = true when the tag is not a tern-db one (plugin releases are
+-- made with --latest=false, so that means someone forgot) or there is no redirect; or err when curl failed.
+local function latest_version(cx, cb)
+	local argv = { system_program("curl"), "--silent", "--show-error", "--head", "--connect-timeout", "20", "--max-time", "30" }
+	if not testing() then
+		for _, a in { "--proto", "=https" } do
+			table.insert(argv, a)
+		end
 	end
+	table.insert(argv, web_base() .. "/" .. REPO .. "/releases/latest")
+	exec(cx, argv, { timeout_ms = 40000 }, function(result, cx2, why)
+		if not result then
+			cb(nil, false, "curl would not start: " .. tostring(why), cx2)
+			return
+		end
+		if result.status ~= 0 then
+			cb(nil, false, "Could not reach GitHub: " .. first_line(result.stderr), cx2)
+			return
+		end
+		local location = nil
+		for line in result.stdout:gmatch("[^\r\n]+") do
+			location = line:match("^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:%s*(%S+)") or location
+		end
+		local tag = if location then location:match("/releases/tag/([^/?#]+)$") else nil
+		local version = if tag and tag:sub(1, #TAG_PREFIX) == TAG_PREFIX then tag:sub(#TAG_PREFIX + 1) else nil
+		if version and parse_version(version) then
+			cb(version, false, nil, cx2)
+		else
+			cb(nil, true, nil, cx2)
+		end
+	end)
 end
 
 ---------------------------------------------------------------------------------------------------------------------
 -- Downloading
 ---------------------------------------------------------------------------------------------------------------------
 
--- The asset's address, if it is one of ours: https from this repository's releases (any, for a test server).
+-- An asset address from the API's JSON, if it is one of ours: this repository's releases on github.com (any, for a
+-- test server). The web downloads build their addresses here and need no check.
 local function trusted(url: string): boolean
-	if api_override() then
+	if testing() then
 		return true
 	end
-	return url:sub(1, #DOWNLOAD_PREFIX) == DOWNLOAD_PREFIX
+	local prefix = WEB .. "/" .. REPO .. "/releases/download/"
+	return url:sub(1, #prefix) == prefix
 end
 
 -- curl through tern.process: tern.fetch caps a body at 16 MiB and cannot write a file.
@@ -281,7 +364,7 @@ local function curl(cx, url: string, out: string, timeout_ms: number, cb)
 	for _, a in { "--connect-timeout", "20", "--output", out } do
 		table.insert(argv, a)
 	end
-	if not api_override() then
+	if not testing() then
 		for _, a in { "--proto", "=https", "--proto-redir", "=https" } do
 			table.insert(argv, a)
 		end
@@ -393,30 +476,17 @@ local function megabytes(size: number?): string
 	return string.format(" (%.0f MB)", size / (1024 * 1024))
 end
 
--- Downloads `release` for this machine: done({ program, source, version }, cx) when it is installed and runs.
-local function fetch_release(cx, release, target: string, ext: string, verb: string, done)
-	local archive_name = string.format("tern-db-%s-%s.%s", release.version, target, ext)
-	local archive, sums = release.assets[archive_name], release.assets["SHA256SUMS"]
-	if not archive then
-		cx:toast("error", "tern-db " .. release.version .. " has no build for " .. target, archive_name .. " is not among the release's files.")
-		busy = false
-		return
-	end
-	if not sums then
-		cx:toast("error", "tern-db " .. release.version .. " has no SHA256SUMS", "It is not downloaded without a checksum.")
-		busy = false
-		return
-	end
-	if not trusted(archive.url) or not trusted(sums.url) then
-		cx:toast("error", "Refused a download address", "tern-db is only fetched from https://github.com/" .. REPO .. "/releases.")
-		busy = false
-		return
-	end
-
+-- A download plan: what to fetch and how to check it.
+--   archive_name  the file's name, also its line in the sums file
+--   archive_url, sums_url
+--   size          bytes, when known (for the toast)
+--   version       the version the binary has to report, when known in advance (the API's versioned assets)
+--   fallback      function(cx) run instead of failing when SHA256SUMS is not there (HTTP 404) or does not list the
+--                 unversioned name (a release from before they existed)
+-- Downloads it for this machine: done({ program, source, version }, cx) when it is installed and runs.
+local function fetch_plan(cx, plan, ext: string, target: string, verb: string, done)
 	local bin = join(tern.plugin.data, "bin")
 	local tmp = join(bin, ".download")
-	local target_dir = join(bin, release.version)
-	local binary = join(target_dir, PLAIN)
 	local archive_file = join(tmp, "archive." .. ext)
 	local sums_file = join(tmp, "SHA256SUMS")
 	wipe(tmp)
@@ -427,21 +497,35 @@ local function fetch_release(cx, release, target: string, ext: string, verb: str
 		return
 	end
 
-	cx:toast("info", "Downloading tern-db " .. release.version .. megabytes(archive.size), "From github.com/" .. REPO)
-	curl(cx, sums.url, sums_file, SUMS_TIMEOUT_MS, function(ok, why, cx2)
+	cx:toast("info", "Downloading tern-db" .. (if plan.version then " " .. plan.version else "") .. megabytes(plan.size), "From github.com/" .. REPO)
+	curl(cx, plan.sums_url, sums_file, SUMS_TIMEOUT_MS, function(ok, why, cx2)
 		if not ok then
+			if plan.fallback and why and why:find("404", 1, true) then
+				wipe(tmp)
+				plan.fallback(cx2)
+				return
+			end
 			fail(cx2, tmp, "Could not download SHA256SUMS", why)
 			return
 		end
 		local read_ok, text = pcall(tern.fs.read, sums_file, 256 * 1024)
-		local expected = if read_ok then expected_hash(text, archive_name) else nil
+		local expected = if read_ok then expected_hash(text, plan.archive_name) else nil
 		if not expected then
-			fail(cx2, tmp, "SHA256SUMS does not list " .. archive_name, "It is not installed without a checksum.")
+			if plan.fallback then
+				-- An older release: its sums list only the versioned names.
+				wipe(tmp)
+				plan.fallback(cx2)
+				return
+			end
+			fail(cx2, tmp, "SHA256SUMS does not list " .. plan.archive_name, "It is not installed without a checksum.")
 			return
 		end
-		curl(cx2, archive.url, archive_file, ARCHIVE_TIMEOUT_MS, function(ok2, why2, cx3)
+		-- A directory per archive: a running tab's binary is never overwritten, and a rebuilt release gets its own.
+		local target_dir = join(bin, expected:sub(1, 12))
+		local binary = join(target_dir, PLAIN)
+		curl(cx2, plan.archive_url, archive_file, ARCHIVE_TIMEOUT_MS, function(ok2, why2, cx3)
 			if not ok2 then
-				fail(cx3, tmp, "Could not download tern-db " .. release.version, why2)
+				fail(cx3, tmp, "Could not download tern-db", why2)
 				return
 			end
 			sha256_of(cx3, archive_file, function(actual, why3, cx4)
@@ -465,19 +549,20 @@ local function fetch_release(cx, release, target: string, ext: string, verb: str
 					wipe(tmp)
 					if not tern.fs.exists(binary) then
 						wipe(target_dir)
-						fail(cx5, tmp, "The archive holds no " .. PLAIN, archive_name)
+						fail(cx5, tmp, "The archive holds no " .. PLAIN, plan.archive_name)
 						return
 					end
 					local function check(cx6)
 						exec(cx6, { binary, "--version" }, { timeout_ms = VERSION_TIMEOUT_MS }, function(res, cx7, why5)
 							local version = if res and res.status == 0 then res.stdout:match("^tern%-db%s+(%S+)") else nil
-							if version ~= release.version then
+							if not version or (plan.version and version ~= plan.version) then
 								wipe(target_dir)
-								fail(cx7, tmp, "The downloaded tern-db does not run here", if res then first_line(if res.stderr ~= "" then res.stderr else res.stdout) else tostring(why5))
+								local reason = if res then first_line(if res.stderr ~= "" then res.stderr else res.stdout) else tostring(why5)
+								fail(cx7, tmp, "The downloaded tern-db does not run here", reason)
 								return
 							end
-							tern.kv.set(KV_KEY, { version = version, path = binary, target = target, tag = release.tag })
-							prune(release.version)
+							tern.kv.set(KV_KEY, { version = version, path = binary, target = target })
+							prune(expected:sub(1, 12))
 							busy = false
 							cx7:toast("success", "tern-db " .. version .. " " .. verb, binary)
 							done({ program = binary, source = "downloaded", version = version }, cx7)
@@ -496,6 +581,63 @@ local function fetch_release(cx, release, target: string, ext: string, verb: str
 	end)
 end
 
+-- The plan for the fixed, unversioned names of the Latest release: no API.
+local function web_plan(target: string, ext: string, fallback)
+	local base = web_base() .. "/" .. REPO .. "/releases/latest/download/"
+	local name = string.format("tern-db-%s.%s", target, ext)
+	return { archive_name = name, archive_url = base .. name, sums_url = base .. "SHA256SUMS", fallback = fallback }
+end
+
+-- The plan for an API release's versioned assets; nil (after a toast) when it cannot be used.
+local function release_plan(cx, release, target: string, ext: string)
+	local name = string.format("tern-db-%s-%s.%s", release.version, target, ext)
+	local archive, sums = release.assets[name], release.assets["SHA256SUMS"]
+	if not archive then
+		cx:toast("error", "tern-db " .. release.version .. " has no build for " .. target, name .. " is not among the release's files.")
+		return nil
+	end
+	if not sums then
+		cx:toast("error", "tern-db " .. release.version .. " has no SHA256SUMS", "It is not downloaded without a checksum.")
+		return nil
+	end
+	if not trusted(archive.url) or not trusted(sums.url) then
+		cx:toast("error", "Refused a download address", "tern-db is only fetched from https://github.com/" .. REPO .. "/releases.")
+		return nil
+	end
+	return {
+		archive_name = name,
+		archive_url = archive.url,
+		sums_url = sums.url,
+		size = archive.size,
+		version = release.version,
+	}
+end
+
+-- The API way: the newest tern-db release's versioned assets. `have` is the installed version (an update), or nil.
+local function via_api(cx, target: string, ext: string, have: string?, verb: string, done)
+	latest_api(cx, function(release, err, cx2)
+		if not release then
+			busy = false
+			cx2:toast("error", "Could not look up tern-db", err)
+			return
+		end
+		if have then
+			local current, newest = parse_version(have), parse_version(release.version)
+			if current and newest and compare(newest, current) <= 0 then
+				busy = false
+				cx2:toast("success", "tern-db is up to date", "Version " .. have)
+				return
+			end
+		end
+		local plan = release_plan(cx2, release, target, ext)
+		if not plan then
+			busy = false
+			return
+		end
+		fetch_plan(cx2, plan, ext, target, verb, done)
+	end)
+end
+
 -- Downloads the newest tern-db for this machine and installs it. done(found, cx) once it runs.
 function install.download(cx, done)
 	if busy then
@@ -503,20 +645,17 @@ function install.download(cx, done)
 		return
 	end
 	busy = true
-	latest(cx, function(release, err, cx2)
-		if not release then
+	platform(cx, function(target, ext, why, cx2)
+		if not target then
 			busy = false
-			cx2:toast("error", "Could not look up tern-db", err)
+			cx2:toast("error", "No tern-db download for " .. why, "Build it with: cargo install --git https://github.com/" .. REPO .. " tern-db")
 			return
 		end
-		platform(cx2, function(target, ext, why, cx3)
-			if not target then
-				busy = false
-				cx3:toast("error", "No tern-db download for " .. why, "Build it with: cargo install --git https://github.com/" .. REPO .. " tern-db")
-				return
-			end
-			fetch_release(cx3, release, target, ext, "installed", done)
+		-- No SHA256SUMS under /releases/latest means the Latest badge is on a plugin release: ask the API.
+		local plan = web_plan(target, ext, function(cx3)
+			via_api(cx3, target, ext, nil, "installed", done)
 		end)
+		fetch_plan(cx2, plan, ext, target, "installed", done)
 	end)
 end
 
@@ -579,17 +718,20 @@ function install.update(cx)
 			return
 		end
 		busy = true
-		latest(cx2, function(release, err, cx3)
-			if not release then
+		local verb = "updated from " .. found.version
+		latest_version(cx2, function(version, fallback, err, cx3)
+			if err then
 				busy = false
 				cx3:toast("error", "Could not look up tern-db", err)
 				return
 			end
-			local have, newest = parse_version(found.version), parse_version(release.version)
-			if have and newest and compare(newest, have) <= 0 then
-				busy = false
-				cx3:toast("success", "tern-db is up to date", "Version " .. found.version)
-				return
+			if not fallback then
+				local have, newest = parse_version(found.version), parse_version(version)
+				if have and newest and compare(newest, have) <= 0 then
+					busy = false
+					cx3:toast("success", "tern-db is up to date", "Version " .. found.version)
+					return
+				end
 			end
 			platform(cx3, function(target, ext, why, cx4)
 				if not target then
@@ -597,7 +739,14 @@ function install.update(cx)
 					cx4:toast("error", "No tern-db download for " .. why)
 					return
 				end
-				fetch_release(cx4, release, target, ext, "updated from " .. found.version, function() end)
+				if fallback then
+					via_api(cx4, target, ext, found.version, verb, function() end)
+					return
+				end
+				local plan = web_plan(target, ext, function(cx5)
+					via_api(cx5, target, ext, found.version, verb, function() end)
+				end)
+				fetch_plan(cx4, plan, ext, target, verb, function() end)
 			end)
 		end)
 	end)

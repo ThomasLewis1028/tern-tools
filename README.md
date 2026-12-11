@@ -28,11 +28,12 @@ github.com/ThomasLewis1028/tern-tools/plugins/db
 
 `run` is complete as installed. `db` needs the `tern-db` program, which the Install box cannot copy, so the plugin gets
 it itself: the first time you use **Open database…** (or any other database command) it offers **Download tern-db**.
-That fetches the newest release for your OS from this repository's GitHub releases, checks its SHA-256 against the
-`SHA256SUMS` published with it, and unpacks it into the plugin's own data folder. Nothing else to install, no Rust.
+That fetches the newest release for your OS from this repository's GitHub releases (plain github.com downloads, no API
+calls, so no rate limit to hit), checks its SHA-256 against the `SHA256SUMS` published with it, and unpacks it into the
+plugin's own data folder. Nothing else to install, no Rust.
 **Update tern-db** in the palette does the same for a newer release. Downloads exist for Linux x86-64, Windows x86-64
 (also runs on Windows on ARM) and macOS on Apple silicon; elsewhere build it with `cargo install` (see the
-[plugin README](plugins/db/README.md)). The trust model is in [DEC-005](docs/decision-log.md).
+[plugin README](plugins/db/README.md)). The trust model is in [DEC-005](docs/decision-log.md) and DEC-006.
 
 ## Working on it
 
@@ -65,8 +66,10 @@ or the workflow fails before building anything.
    * `tern-db-v…`: builds `tern-db` for `x86_64-unknown-linux-musl` (static), `x86_64-pc-windows-msvc` and
      `aarch64-apple-darwin`, checks each binary reports the tag's version, and publishes a GitHub Release with
      `tern-db-<version>-<target>.tar.gz` (`.zip` on Windows; each holds the binary, `LICENSE` and `README.md`), a
-     `SHA256SUMS` file and generated notes. The `db` plugin's download reads exactly these.
-   * `run-v…` / `db-v…`: publishes a release with `<plugin>-<version>.zip`, the plugin folder, for a pinned copy.
+     `SHA256SUMS` file and generated notes, marked Latest. Each archive is also published unversioned
+     (`tern-db-<target>.<ext>`), which gives the fixed `…/releases/latest/download/…` URLs the `db` plugin downloads from.
+   * `run-v…` / `db-v…`: publishes a release with `<plugin>-<version>.zip`, the plugin folder, for a pinned copy; it is
+     never marked Latest, so "Latest" always means the newest tern-db.
    A version with a suffix (`0.2.0-rc.1`) is published as a pre-release, and the `db` plugin never downloads those.
 
 A plugin that changes how it uses `tern-db` should be released after the `tern-db` it needs, since **Download tern-db**
