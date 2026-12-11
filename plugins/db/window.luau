@@ -8,31 +8,21 @@
 -- ~/.cargo/bin, the copy this plugin downloaded into its data folder, the checkout's target/release) and, when there is
 -- none, offers "Download tern-db": the newest GitHub release, checked against its SHA-256 sums. "Update tern-db" does
 -- the same for a downloaded copy. The connections, their ssh tunnels and their passwords are tern-db's.
--- On Windows it looks for tern-db.exe and writes the tab's command line for PowerShell, which is the shell Tern
--- starts there.
+-- On Windows it looks for tern-db.exe.
+--
+-- A tab is opened as a plain shell and, once that shows its prompt, the command is typed into it, written in the language
+-- of the shell the pane really runs (lib/shell.luau: bash, zsh, fish, PowerShell, cmd, nushell; Git Bash and WSL get
+-- their own path spelling). Tern offers no way to start a program without a shell, and a Launch.command is parsed by
+-- the user's shell, so guessing PowerShell on Windows broke Git Bash. The tab stays a shell after tern-db exits.
 
 local install = require("./lib/install")
 local updates = require("./lib/updates")
+local shell = require("./lib/shell")
 
 local LIST_TIMEOUT_MS = 8000
 
-local WINDOWS = tern.runtime.os == "windows"
-
--- One argument quoted for the pane's login shell: POSIX single quotes, or PowerShell's (a quote is doubled).
-local function quote(s: string): string
-	if WINDOWS then
-		return "'" .. s:gsub("'", "''") .. "'"
-	end
-	return "'" .. s:gsub("'", "'\\''") .. "'"
-end
-
--- The program as the first word of a command line: PowerShell needs `&` to run a quoted path.
-local function invoke(program: string): string
-	if WINDOWS then
-		return "& " .. quote(program)
-	end
-	return quote(program)
-end
+local READY_POLL_MS = 50
+local READY_GIVE_UP_MS = 10000
 
 -- The first line of a process's complaint, for a toast.
 local function first_line(text: string): string
@@ -63,35 +53,90 @@ local function list(cx, done)
 	end)
 end
 
--- `list --json` says which file each connection came from; `open` gets the same file, whatever
--- environment the new tab's shell has.
-local function config_flag(c: any): string
-	if type(c.config) == "string" and c.config ~= "" then
-		return " --config " .. quote(c.config)
-	end
-	return ""
-end
-
 local function describe(c: any): string
 	local where = if type(c.ssh) == "string" then "via " .. c.ssh else tostring(c.host) .. ":" .. tostring(c.port)
 	local mode = if c.read_only == false then "read-write" else "read-only"
 	return where .. " · " .. tostring(c.database) .. " · " .. mode
 end
 
--- Opens `<program> <args>` in a new tab named `name`. `config` is the connections file to give it, when one is known.
-local function launch(cx, program: string, name: string, args: string, config: string?)
-	local flag = if config and config ~= "" then " --config " .. quote(config) else ""
-	local tab, err = cx.layout:tab({
-		name = name,
-		launch = { command = invoke(program) .. flag .. " " .. args },
-	})
-	if err then
-		cx:toast("error", if tab then name .. " opened incomplete" else name .. " not opened", err)
+-- The shell a pane runs: { family, flavor } (lib/shell.luau), from the pane's own program, else Settings › Shell.
+local function shell_target(cx, pane_id: number)
+	local program = nil
+	local ok, info = pcall(function()
+		return cx.session:pane(pane_id)
+	end)
+	if ok and info then
+		program = info.program
 	end
+	local setting_ok, setting = pcall(function()
+		return cx.settings:get("shell")
+	end)
+	return shell.target(tern.runtime.os, program, if setting_ok and type(setting) == "string" then setting else nil)
+end
+
+-- Types `line` into `pane` once its shell shows a prompt (typed earlier, a slow shell start would eat or mangle it).
+local function type_when_ready(pane_id: number, line: string, waited: number)
+	tern.timer(READY_POLL_MS, function(cx)
+		if cx == nil then
+			return
+		end
+		local ok, info = pcall(function()
+			return cx.session:pane(pane_id)
+		end)
+		if not ok or info == nil or info.exited then
+			return
+		end
+		local ready = info.at_prompt == true
+			or (info.at_prompt == nil and not info.busy and waited >= 500)
+			or waited >= READY_GIVE_UP_MS
+		if not ready then
+			type_when_ready(pane_id, line, waited + READY_POLL_MS)
+			return
+		end
+		local sent, err = pcall(function()
+			cx:run(pane_id, line .. "\r")
+		end)
+		if not sent then
+			cx:toast("error", "tern-db not started", tostring(err))
+		end
+	end)
+end
+
+-- Opens a tab named `name` with a shell and runs `<program> <args>` in it, written for that shell. `args` are words
+-- after the program: plain strings are quoted when needed, { q = text } always. `config` is the connections file to
+-- give it, when one is known.
+local function launch(cx, program: string, name: string, args: { any }, config: string?)
+	local pane_id = cx.layout:new_tab({})
+	if pane_id == nil then
+		cx:toast("error", name .. " not opened", "The tab could not be opened")
+		return
+	end
+	local info = cx.session:pane(pane_id)
+	if info and info.tab then
+		pcall(function()
+			cx.layout:name_tab(info.tab, name)
+		end)
+	end
+	local target = shell_target(cx, pane_id)
+	local words = {}
+	if type(config) == "string" and config ~= "" then
+		-- tern-db is a Windows program on Windows, also under WSL, so only Git Bash's spelling of the path changes.
+		table.insert(words, "--config")
+		table.insert(words, { q = if target.flavor == "wsl" then config else shell.path(target.flavor, config) })
+	end
+	for _, a in args do
+		table.insert(words, a)
+	end
+	local ok, line = pcall(shell.line, { program = program, args = words }, target)
+	if not ok then
+		cx:toast("error", name .. " not opened", tostring(line))
+		return
+	end
+	type_when_ready(pane_id, line, 0)
 end
 
 -- Finds tern-db (offering the download when it is missing), then opens it in a tab.
-local function open_tab(cx, name: string, args: string)
+local function open_tab(cx, name: string, args: { any })
 	install.ensure(cx, function(found, cx2)
 		launch(cx2, found.program, name, args, nil)
 	end)
@@ -134,20 +179,14 @@ command({
 					return
 				end
 				if item.kind == "add" then
-					launch(cx3, program, "Add database connection", "add", config)
+					launch(cx3, program, "Add database connection", { "add" }, config)
 					return
 				elseif item.kind == "manage" then
-					launch(cx3, program, "Database connections", "connections", config)
+					launch(cx3, program, "Database connections", { "connections" }, config)
 					return
 				end
 				local name = item.connection.name
-				local tab, err = cx3.layout:tab({
-					name = name,
-					launch = { command = invoke(program) .. config_flag(item.connection) .. " open " .. quote(name) },
-				})
-				if err then
-					cx3:toast("error", if tab then "Database opened incomplete" else "Database not opened", err)
-				end
+				launch(cx3, program, name, { "open", { q = name } }, item.connection.config)
 			end)
 		end)
 	end,
@@ -158,7 +197,7 @@ command({
 	title = "Open tern-db",
 	icon = "database",
 	run = function(cx)
-		open_tab(cx, "Databases", "open")
+		open_tab(cx, "Databases", { "open" })
 	end,
 })
 
@@ -167,7 +206,7 @@ command({
 	title = "Add database connection…",
 	icon = "plus",
 	run = function(cx)
-		open_tab(cx, "Add database connection", "add")
+		open_tab(cx, "Add database connection", { "add" })
 	end,
 })
 
@@ -176,7 +215,7 @@ command({
 	title = "Manage database connections",
 	icon = "settings",
 	run = function(cx)
-		open_tab(cx, "Database connections", "connections")
+		open_tab(cx, "Database connections", { "connections" })
 	end,
 })
 

@@ -275,3 +275,40 @@ above. Reading the version from the API - rejected: rate limits. Comparing the c
 list for those is a guess. The offered "plugin X" is a tag, while the install brings the branch tip. A plugin installed
 by `tern plugin install ./dir` has no origin file and is never checked. The test-only variables are
 `TERN_TOOLS_REPO_URL` and `TERN_TOOLS_PLUGIN_SOURCE`.
+
+## DEC-008 - Command lines are written for the shell the pane runs
+
+**Date:** 2026-12-11
+**Status:** Decided
+
+On Thomas's Windows laptop "Add database connection…" printed `-bash: syntax error near unexpected token '&'`: db 0.2.2
+opened its tab with `Launch.command = "& 'C:\…\tern-db.exe' add"`, PowerShell syntax, because it assumed PowerShell on
+Windows. Tern runs a `Launch.command` through the user's shell (Settings › General › Shell; he uses Git Bash), so the
+plugin has to write the line in that shell's language. The run plugin typed POSIX-only lines (`cd 'x' && clear &&
+K='v' 'prog'`) and had the same flaw. Both now build lines with `lib/shell.luau` (the same file in both plugins, checked by
+CI; pure, so it is unit-tested with the standalone Luau CLI in `tests/luau/shell_test.luau`).
+
+* **Families:** `posix` (bash, zsh, sh, dash, ksh), `fish`, `pwsh` (PowerShell 7: `&`, `&&`), `powershell` (5.1: no `&&`,
+  steps chained as `a; if ($?) { b }`), `cmd`, `nu`. Quoting is per family (fish keeps `\\` and `\'` special in single
+  quotes; PowerShell also doubles typographic quotes; cmd uses argv-style double quotes; nu falls back to escaped double
+  quotes). Environment: a `K=v` prefix for posix and fish (so functions and aliases still apply), a scoped
+  save/set/restore block for PowerShell, `set` for cmd, `with-env` for nu.
+* **Paths on Windows for posix-family shells:** Git Bash, MSYS2 and Cygwin get `C:/Users/x` (accepted by all three and by the
+  Windows executable), WSL gets `/mnt/c/Users/x`; a path that is not a Windows path is left alone.
+* **Detecting the shell, not guessing from the OS:** the plugin opens a tab with no command (a plain shell), reads the shell
+  from Settings › Shell, else the pane's `program`, and types the line with `cx:run` once the pane is `at_prompt` (the run
+  plugin's existing pattern; ten seconds at most). In testing a pane running fish or pwsh reported `program = "bash"`, so
+  the setting comes first. The tab stays a shell after `tern-db` exits. Tern documents no way to start a program without a
+  shell (`Launch.command` is a shell command line; `Launch.block` is for plugin blocks only), so this is the way.
+* **Linux output unchanged:** for bash and zsh the lines are byte-for-byte what they were (the db line now sits in a typed
+  line instead of `Launch.command`; the run line is identical), which the unit tests pin.
+
+**Alternatives considered:** Guessing by OS with a PowerShell/POSIX switch - rejected: it is what broke. Wrapping in
+`powershell -Command` or `bash -c` - rejected: it needs to know the shell anyway, and nests another quoting layer.
+`cx.settings` alone - rejected: empty means the login shell, which only the pane knows.
+
+**Consequences:** Only a real Windows Tern shows Git Bash's `program` value, the ConPTY and PSReadLine behaviour of a typed
+line, `Settings › Shell` spellings, and how WSL reports itself. PowerShell was verified on Linux by running the generated lines with `pwsh -Command` and by typing a test line with `cx:run` into a
+pwsh pane (it executed).
+The run plugin's project and path logic (`util.*`) is still POSIX-minded: its `.tern/run.json` `before` and `args`
+are the user's own text, and `${root}` substitution quotes POSIX-style.

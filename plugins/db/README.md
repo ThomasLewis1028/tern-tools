@@ -20,6 +20,15 @@ or `tern plugin install github.com/ThomasLewis1028/tern-tools/plugins/db`; from 
 | Check for Database updates now (plugin and tern-db) | ignores the daily limit |
 | Turn Database update checks off / on | |
 
+## How it starts tern-db
+
+Each command opens a new tab with a plain shell and, once that shell shows its prompt, types the `tern-db` command into it
+(Tern can only start a command through the pane's shell, and a command line is parsed in that shell's language). The line is
+written for the shell the pane really runs, taken from Settings › General › Shell and, when that is empty, from the pane:
+bash, zsh, sh, dash and ksh, fish (3.1+), PowerShell 7 and Windows PowerShell 5.1, cmd.exe and nushell. On Windows, Git Bash
+(and MSYS2 or Cygwin) get `C:/Users/…` paths and WSL gets `/mnt/c/…`. The tab stays a shell after `tern-db` exits, so you
+see the prompt again; close the tab or type `exit`. See [DEC-008](../../docs/decision-log.md).
+
 ## Getting tern-db
 
 The plugin is only a launcher; the program is `tern-db`, a native binary. It looks for one in this order and uses the

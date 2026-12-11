@@ -85,6 +85,15 @@ data directory (`tern.kv`), never in the repo file. Limits: the window half
 reads the local disk, so panes on a remote host aren't projects; only Linux
 shells with Tern's integration are tested.
 
+## Which shell
+
+The line a run types (`cd`, `clear`, your `before`, the environment, the program) is written for the shell the run pane
+really runs: Settings › General › Shell, and when that is empty the pane's own program. bash, zsh, sh, dash and ksh get
+exactly what they always got; fish (3.1+), PowerShell 7, Windows PowerShell 5.1, cmd.exe and nushell get their own syntax
+(`&&` becomes `; if ($?) { … }` in Windows PowerShell; a PowerShell environment is set only for the program). On Windows,
+Git Bash gets `C:/…` paths and WSL `/mnt/c/…`. `before` and `args` are your own text: write them for the shell you use.
+The Edit block's preview line is always shown in POSIX syntax. See [DEC-008](../../docs/decision-log.md).
+
 ## Keeping `.tern/run.json` out of git
 
 Run configurations are personal (your Godot path, your arguments), so ignore the

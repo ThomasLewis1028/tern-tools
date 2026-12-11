@@ -1,7 +1,7 @@
 schema = 1
 id = "run"
 name = "Run"
-version = "0.1.1"
+version = "0.1.2"
 description = "Run configurations per project: saved in .tern/run.json, edited in a block, run in a reused shell pane."
 icon = "play"
 host = "host.luau"

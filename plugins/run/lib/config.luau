@@ -14,6 +14,7 @@
 -- it.
 
 local util = require("./util")
+local shell = require("./shell")
 
 local config = {}
 
@@ -36,6 +37,7 @@ local KEYS: { [string]: boolean } = {
 	before = true,
 }
 local ENV_NAME = "^[A-Za-z_][A-Za-z0-9_]*$"
+local DEFAULT_TARGET = { family = "posix", flavor = "native" }
 
 config.ENV_NAME = ENV_NAME
 
@@ -280,24 +282,6 @@ local function sorted_keys(env: { [string]: string }): { string }
 	return keys
 end
 
--- The program as a shell word: quoted, but `~/…` still reaches $HOME.
-local function program_word(program: string): string
-	if string.sub(program, 1, 2) == "~/" then
-		return '"$HOME"' .. util.quote(string.sub(program, 2))
-	end
-	return util.quote(program)
-end
-
--- `before` as one && operand: grouped when it holds operators that would bind
--- looser than the &&.
-local function before_operand(before: string): string
-	local stripped = string.gsub(before, "&&", "")
-	if string.find(stripped, "[;&|\n]") then
-		return "{ " .. string.gsub(before, "[;%s]+$", "") .. "; }"
-	end
-	return before
-end
-
 -- The absolute working directory of `c` (its `cwd` against `root`).
 function config.cwd(root: string, c: Config): string
 	local x = config.expand(root, c)
@@ -306,26 +290,23 @@ end
 
 -- The line a shell runs for `c`: change directory, clear, the `before`
 -- command, then the program with its environment as an assignment prefix (not
--- `env`, so shell functions and aliases of the program still apply).
+-- `env`, so shell functions and aliases of the program still apply; PowerShell,
+-- cmd and nushell have their own way, see shell.luau), written for the shell
+-- `target` ({ family, flavor }, from shell.target; default: a POSIX shell).
 -- Returns the line and the absolute working directory. Raises when `~` can't
 -- be resolved.
-function config.line(root: string, c: Config): (string, string)
+function config.line(root: string, c: Config, target: any?): (string, string)
 	local x = config.expand(root, c)
 	local cwd = util.resolve(root, if x.cwd == "" then "." else x.cwd)
-	local parts: { string } = { "cd " .. util.quote(cwd), "clear" }
-	if util.trim(x.before) ~= "" then
-		table.insert(parts, before_operand(util.trim(x.before)))
-	end
-	local words: { string } = {}
-	for _, k in sorted_keys(x.env) do
-		table.insert(words, k .. "=" .. util.quote(x.env[k]))
-	end
-	table.insert(words, program_word(x.program))
-	if util.trim(x.args) ~= "" then
-		table.insert(words, util.trim(x.args))
-	end
-	table.insert(parts, table.concat(words, " "))
-	return table.concat(parts, " && "), cwd
+	local line = shell.line({
+		cwd = cwd,
+		clear = true,
+		before = util.trim(x.before),
+		env = x.env,
+		program = x.program,
+		raw_args = util.trim(x.args),
+	}, target or DEFAULT_TARGET)
+	return line, cwd
 end
 
 -- What the configuration runs, for lists and previews: `KEY=v program args`

@@ -20,6 +20,7 @@ local util = require("./lib/util")
 local config = require("./lib/config")
 local detect = require("./lib/detect")
 local updates = require("./lib/updates")
+local shell = require("./lib/shell")
 
 local PICK = "plugin.run.pick"
 local STOP_WAIT_MS = 5000
@@ -187,6 +188,25 @@ local function pane_info(cx, id: number?): any
 	return if ok then pane else nil
 end
 
+-- The shell a pane runs, as { family, flavor } (lib/shell.luau): from the pane's own program, else Settings › Shell.
+-- A run pane that is busy reports the running program, not its shell, so what was seen at the prompt is remembered.
+local shell_targets: { [number]: any } = {}
+
+local function shell_target(cx, id: number, pane: any): any
+	local program = if pane then pane.program else nil
+	local setting_ok, setting = pcall(function()
+		return cx.settings:get("shell")
+	end)
+	if shell.family_of(program) == nil and shell_targets[id] then
+		return shell_targets[id]
+	end
+	local target = shell.target(tern.runtime.os, program, if setting_ok and type(setting) == "string" then setting else nil)
+	if shell.family_of(program) ~= nil then
+		shell_targets[id] = target
+	end
+	return target
+end
+
 local function focused_cwd(cx): string?
 	local p = pane_info(cx, cx.session:focused())
 	if p and type(p.cwd) == "string" and p.cwd ~= "" then
@@ -308,14 +328,23 @@ end
 
 -- Runs `cfg` (a saved or detected configuration) for `root` in its pane.
 local function launch(cx, root: string, cfg: any)
-	local built, line, cwd = pcall(config.line, root, cfg)
+	local built, cwd = pcall(config.cwd, root, cfg)
 	if not built then
-		cx:toast("error", "Can't run " .. cfg.name, util.message(line))
+		cx:toast("error", "Can't run " .. cfg.name, util.message(cwd))
 		return
 	end
 	if not tern.fs.exists(cwd) then
 		cx:toast("error", "Can't run " .. cfg.name, "Working directory " .. util.tilde(cwd) .. " doesn't exist")
 		return
+	end
+	-- The line is written for the pane's shell, so it is built once that pane is known.
+	local function line_for(target: any): string?
+		local ok, line = pcall(config.line, root, cfg, target)
+		if not ok then
+			cx:toast("error", "Can't run " .. cfg.name, util.message(line))
+			return nil
+		end
+		return line
 	end
 	local id = pane_of(root, cfg.name)
 	local pane = pane_info(cx, id)
@@ -339,6 +368,10 @@ local function launch(cx, root: string, cfg: any)
 		end
 	end
 	if reuse then
+		local line = line_for(shell_target(cx, id, pane))
+		if line == nil then
+			return
+		end
 		owned[id] = { root = root, name = cfg.name }
 		if pane.busy then
 			rerun_after_stop(cx, id, root, cfg.name, line)
@@ -360,6 +393,10 @@ local function launch(cx, root: string, cfg: any)
 		return
 	end
 	remember_pane(root, cfg.name, created)
+	local line = line_for(shell_target(cx, created, pane_info(cx, created)))
+	if line == nil then
+		return
+	end
 	when_ready(created, line, root, cfg.name, 0)
 end
 

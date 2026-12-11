@@ -782,7 +782,8 @@ local function field_node(state: State, field: string, d: Draft, errs: { [string
 	}, { control })
 end
 
--- The line a run types, without the `clear` it opens with.
+-- The line a run types, without the `clear` it opens with. The preview is in POSIX syntax; the window half writes the
+-- real line for the pane's own shell.
 local function preview_line(state: State, d: Draft): string?
 	local ok, line = pcall(config.line, state.root, config_of(d))
 	if not ok then

@@ -62,5 +62,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: plugins/db/lib/updates.luau equals plugins/run/lib/updates.luau
-        run: diff -u plugins/db/lib/updates.luau plugins/run/lib/updates.luau
+      - name: plugins/db/lib and plugins/run/lib hold the same updates.luau and shell.luau
+        run: |
+          diff -u plugins/db/lib/updates.luau plugins/run/lib/updates.luau
+          diff -u plugins/db/lib/shell.luau plugins/run/lib/shell.luau
+
+  # The pure Luau modules (lib/shell.luau) run under the standalone Luau CLI, pinned and checked by hash.
+  luau-tests:
+    name: Luau tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Luau 0.749
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/luau.zip" https://github.com/luau-lang/luau/releases/download/0.749/luau-ubuntu.zip
+          echo "f568cabf32f3ab69ce164de023cc0a089027092395b03ac66ec7093570f11bc4  $RUNNER_TEMP/luau.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/luau.zip" -d "$RUNNER_TEMP/luau"
+          chmod +x "$RUNNER_TEMP/luau/luau"
+      - name: tests/luau
+        run: |
+          for t in tests/luau/*_test.luau; do
+            echo "== $t"
+            "$RUNNER_TEMP/luau/luau" "$t"
+          done
