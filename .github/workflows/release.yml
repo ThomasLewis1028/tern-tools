@@ -1,0 +1,213 @@
+name: Release
+
+# One tag per package:
+#   tern-db-v<semver>  builds the tern-db binaries and publishes them with a SHA256SUMS file
+#   run-v<semver>      zips plugins/run
+#   db-v<semver>       zips plugins/db
+# The version in the tag has to equal the one in the package's own manifest.
+on:
+  push:
+    tags:
+      - "tern-db-v*"
+      - "run-v*"
+      - "db-v*"
+
+# No job gets more than this unless it says so. Only GITHUB_TOKEN is used; there are no other secrets.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  meta:
+    name: Check the tag
+    runs-on: ubuntu-latest
+    outputs:
+      package: ${{ steps.parse.outputs.package }}
+      version: ${{ steps.parse.outputs.version }}
+      prerelease: ${{ steps.parse.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag version must equal the manifest version
+        id: parse
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            tern-db-v*) package=tern-db; version=${TAG#tern-db-v}; manifest=tern-db/Cargo.toml ;;
+            run-v*)     package=run;     version=${TAG#run-v};     manifest=plugins/run/plugin.toml ;;
+            db-v*)      package=db;      version=${TAG#db-v};      manifest=plugins/db/plugin.toml ;;
+            *) echo "::error::tag $TAG is not tern-db-v*, run-v* or db-v*"; exit 1 ;;
+          esac
+          if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::tag $TAG does not end in a semantic version (1.2.3 or 1.2.3-rc.1)"
+            exit 1
+          fi
+          # The first top-level `version = "…"` line: [package] is the first table in Cargo.toml.
+          declared=$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' "$manifest")
+          if [ "$declared" != "$version" ]; then
+            echo "::error::tag $TAG says $version but $manifest says ${declared:-nothing}; bump the manifest and re-tag"
+            exit 1
+          fi
+          prerelease=false
+          case "$version" in *-*) prerelease=true ;; esac
+          {
+            echo "package=$package"
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
+  # ---- tern-db: one binary per platform --------------------------------------------------------------------
+
+  build-tern-db:
+    name: Build tern-db (${{ matrix.target }})
+    needs: meta
+    if: needs.meta.outputs.package == 'tern-db'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # Fully static: TLS is rustls and the keyring is zbus, so nothing links libssl or libdbus. It runs on any
+          # Linux, whatever its glibc.
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, archive: tar.gz, exe: "" }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, archive: zip, exe: ".exe" }
+          - { os: macos-14, target: aarch64-apple-darwin, archive: tar.gz, exe: "" }
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      EXE: ${{ matrix.exe }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+
+      - name: Install musl-gcc (ring compiles C)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: release-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            release-${{ matrix.target }}-
+
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked --target "$TARGET" -p tern-db
+
+      - name: The binary reports the tag's version
+        shell: bash
+        run: |
+          set -euo pipefail
+          got=$("target/$TARGET/release/tern-db$EXE" --version)
+          echo "$got"
+          [ "$got" = "tern-db $VERSION" ] || { echo "::error::binary says '$got', expected 'tern-db $VERSION'"; exit 1; }
+
+      - name: Package (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage=$RUNNER_TEMP/stage
+          mkdir -p "$stage" dist
+          cp "target/$TARGET/release/tern-db" LICENSE "$stage/"
+          cp tern-db/README.md "$stage/README.md"
+          tar -czf "dist/tern-db-$VERSION-$TARGET.tar.gz" -C "$stage" tern-db LICENSE README.md
+
+      - name: Package (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'stage'
+          New-Item -ItemType Directory -Force -Path $stage, dist | Out-Null
+          Copy-Item "target/$env:TARGET/release/tern-db.exe" $stage
+          Copy-Item LICENSE $stage
+          Copy-Item tern-db/README.md (Join-Path $stage 'README.md')
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath "dist/tern-db-$env:VERSION-$env:TARGET.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tern-db-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release-tern-db:
+    name: Publish tern-db ${{ needs.meta.outputs.version }}
+    needs: [meta, build-tern-db]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release and upload its assets
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.meta.outputs.version }}
+      PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tern-db-*
+          merge-multiple: true
+          path: dist
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum tern-db-* > SHA256SUMS
+          cat SHA256SUMS
+          [ "$(wc -l < SHA256SUMS)" -eq 3 ] || { echo "::error::expected 3 archives"; exit 1; }
+
+      - name: Create the release
+        run: |
+          set -euo pipefail
+          flags=()
+          [ "$PRERELEASE" = true ] && flags+=(--prerelease)
+          gh release create "$TAG" dist/* --verify-tag --title "tern-db $VERSION" --generate-notes "${flags[@]}"
+
+  # ---- the plugins: a zip of the plugin folder ---------------------------------------------------------------
+
+  release-plugin:
+    name: Publish ${{ needs.meta.outputs.package }} ${{ needs.meta.outputs.version }}
+    needs: meta
+    if: needs.meta.outputs.package != 'tern-db'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release and upload its assets
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ github.ref_name }}
+      PACKAGE: ${{ needs.meta.outputs.package }}
+      VERSION: ${{ needs.meta.outputs.version }}
+      PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Zip the plugin folder
+        run: |
+          set -euo pipefail
+          mkdir dist
+          (cd plugins && zip -r -q "../dist/$PACKAGE-$VERSION.zip" "$PACKAGE" -x '*/tern.d.luau')
+          unzip -l "dist/$PACKAGE-$VERSION.zip"
+
+      - name: Create the release
+        run: |
+          set -euo pipefail
+          flags=()
+          [ "$PRERELEASE" = true ] && flags+=(--prerelease)
+          gh release create "$TAG" "dist/$PACKAGE-$VERSION.zip" --verify-tag --title "$PACKAGE $VERSION" --generate-notes "${flags[@]}"
