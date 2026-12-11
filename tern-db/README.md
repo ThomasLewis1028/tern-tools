@@ -14,9 +14,8 @@ tern plugin link plugins/db             # adds "Open database…" to Tern's pale
 ```
 
 Without a checkout: `cargo install --git https://github.com/ThomasLewis1028/tern-tools tern-db`, then
-`tern plugin install github.com/ThomasLewis1028/tern-tools/plugins/db` (the repository is private for now, so both need
-access to it). Rust is only needed to build: the result is one native binary with no runtime, so a built binary can be
-copied to another machine of the same OS instead.
+`tern plugin install github.com/ThomasLewis1028/tern-tools/plugins/db`. Rust is only needed to build: the result is one
+native binary with no runtime, so a built binary can be copied to another machine of the same OS instead.
 
 The plugin looks for the binary on your login shell's `PATH`, then in `~/.cargo/bin`, then in the checkout's
 `target/release`, so `cargo build --release` is enough while developing. Without the plugin, run

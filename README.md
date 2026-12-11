@@ -11,8 +11,6 @@ installed one at a time. Take only the ones you want.
 
 `tern plugin install github.com/OWNER/REPO/PATH` clones the default branch shallowly and installs only that folder.
 There is no version pin in the URL; to install a tagged release, clone the tag and `tern plugin install ./plugins/<name>`.
-The repository is private for now: installing needs access to it and a git credential helper for https
-(`gh auth setup-git`), because Tern runs git with prompts off.
 
 `tern-db` needs Rust only to build. The result is one native binary with no runtime (TLS is rustls), so a built
 binary can be copied to another machine of the same OS.

@@ -70,3 +70,20 @@ the defaults are Ctrl+Shift+F10 (run), Alt+Shift+F10 (pick) and Alt+Shift+F2
 pane id that is reused by Tern for another terminal would be typed into, so a
 restart that renumbers panes forgets them at window start. Debugging, remote
 panes and Node, Python or Make detection are not part of it.
+## DEC-003 - The repository is public
+
+**Date:** 2026-12-11
+**Status:** Decided (supersedes the "private for now" part of DEC-001)
+
+`tern-tools` is a public GitHub repository.
+
+**Why:** Thomas wants to share the packages with coworkers and others directly. Public makes every install line in the
+READMEs work as written: Tern's folder install clones over https with prompts off, which a private repository fails
+without a credential helper, and `cargo install --git` needs no access either.
+
+**Alternatives considered:** Staying private and handing out access plus `gh auth setup-git` - rejected; every
+coworker would need repository access and a credential helper before the first install.
+
+**Consequences:** Everything committed is world-readable, so a secret scan runs before every push; the first one
+(grep-based, gitleaks is not installed) found nothing. Homelab names in examples were replaced with generic ones.
+
