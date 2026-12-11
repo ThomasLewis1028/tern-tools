@@ -2406,10 +2406,10 @@ pub fn run(config: PathBuf, focus: Option<String>) -> Result<(), tern_sdk::Error
 	}
 	let options =
 		Options::new().app("tern-db").version(env!("CARGO_PKG_VERSION")).feature(feature::EDIT).feature(feature::UNDO);
-	let Some(mut session) = Session::<Msg>::connect(options)? else {
-		eprintln!("tern-db draws through the Tern Surface Protocol: run it in a Tern pane.");
-		std::process::exit(2);
-	};
+	let mut session = crate::stdio::connect::<Msg>(
+		options,
+		"tern-db draws through the Tern Surface Protocol: run it in a Tern pane.",
+	)?;
 	let title = focus.clone().unwrap_or_else(|| "Databases".to_owned());
 	let sf: Surface = session.open(SurfaceOptions::screen().title(title).font(Font::Sans))?;
 	session.stylesheet(sf, "tern-db", Some(&format!("{STYLE}\n{}", sidebar_ui::tint_css())))?;

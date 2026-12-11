@@ -29,6 +29,7 @@ pub mod secrets;
 pub mod sidebar;
 pub mod sqlsplit;
 pub mod sshconfig;
+pub mod stdio;
 pub mod tabs;
 pub mod textbuf;
 pub mod tunnel;
