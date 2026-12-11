@@ -1,0 +1,133 @@
+//! `tern-db`: a database client for Tern.
+//!
+//! `tern-db` (or `tern-db open`) opens the window with every configured connection in a sidebar in the current Tern
+//! pane, drawn through the Tern Surface Protocol; `tern-db open NAME` opens it with that connection expanded,
+//! connected and focused. `tern-db list` prints the configured connections.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use tern_db::connui::{self, Start};
+use tern_db::{app, config};
+
+/// A database client for Tern.
+#[derive(Parser)]
+#[command(version, about, long_about = None)]
+struct Cli {
+	/// The connections file (default: $XDG_CONFIG_HOME/tern-db/connections.toml).
+	#[arg(long, global = true, value_name = "FILE")]
+	config: Option<PathBuf>,
+	#[command(subcommand)]
+	command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+	/// List the configured connections.
+	List {
+		/// Print JSON: an array of connections, for scripts and the Tern plugin.
+		#[arg(long)]
+		json: bool,
+	},
+	/// Open the window: every connection in a sidebar. With a name, that connection is expanded, connected and
+	/// focused, with its last console active.
+	Open {
+		/// The connection's name, as in connections.toml.
+		name: Option<String>,
+	},
+	/// Add a connection: a form that can look for PostgreSQL servers on an ssh host, then tests and saves it.
+	Add,
+	/// Manage the connections: edit, duplicate, delete, test, open.
+	Connections,
+	/// Edit one connection in the form.
+	Edit {
+		/// The connection's name.
+		name: String,
+	},
+}
+
+fn main() -> ExitCode {
+	let cli = Cli::parse();
+	let path = cli.config.unwrap_or_else(config::config_path);
+	let command = cli.command.unwrap_or(Command::Open { name: None });
+	match run(&command, &path) {
+		Ok(()) => ExitCode::SUCCESS,
+		Err(message) => {
+			eprintln!("tern-db: {message}");
+			ExitCode::FAILURE
+		}
+	}
+}
+
+fn run(command: &Command, path: &std::path::Path) -> Result<(), String> {
+	// These show a broken configuration themselves, so they do not need a valid one.
+	match command {
+		Command::Add => return connui::run(path, &Start::Add).map_err(|e| e.to_string()),
+		Command::Connections => return connui::run(path, &Start::Manage).map_err(|e| e.to_string()),
+		Command::Edit { name } => return connui::run(path, &Start::Edit(name.clone())).map_err(|e| e.to_string()),
+		_ => {}
+	}
+	let connections = config::load(path).map_err(|e| e.to_string())?;
+	match command {
+		Command::List { json } => {
+			if *json {
+				let entries: Vec<ListEntry<'_>> =
+					connections.iter().map(|connection| ListEntry { connection, config: path }).collect();
+				println!("{}", serde_json::to_string(&entries).map_err(|e| e.to_string())?);
+			} else if connections.is_empty() {
+				println!("No connections in {}.", path.display());
+				println!("Run `tern-db add` to add one, or copy connections.example.toml there and edit it.");
+			} else {
+				print_table(&connections);
+			}
+			Ok(())
+		}
+		Command::Open { name } => {
+			if connections.is_empty() {
+				// Nothing to show yet: the add form, which opens the window on the connection it saves.
+				return connui::run(path, &Start::Add).map_err(|e| e.to_string());
+			}
+			if let Some(name) = name {
+				config::find(connections, name).map_err(|e| e.to_string())?;
+			}
+			app::run(path.to_owned(), name.clone()).map_err(|e| e.to_string())
+		}
+		Command::Add | Command::Connections | Command::Edit { .. } => Ok(()),
+	}
+}
+
+/// One connection in `list --json`: its fields, and the file it came from, so that `open` can be given
+/// the same file whatever environment its shell has.
+#[derive(serde::Serialize)]
+struct ListEntry<'a> {
+	#[serde(flatten)]
+	connection: &'a config::Connection,
+	config: &'a std::path::Path,
+}
+
+fn print_table(connections: &[config::Connection]) {
+	let rows: Vec<[String; 5]> = connections
+		.iter()
+		.map(|c| {
+			[
+				c.name.clone(),
+				c.ssh.clone().unwrap_or_else(|| "-".to_owned()),
+				format!("{}:{}/{}", c.host, c.port, c.database),
+				c.user.clone(),
+				if c.read_only { "read-only" } else { "read-write" }.to_owned(),
+			]
+		})
+		.collect();
+	let head = ["NAME", "SSH", "DATABASE", "USER", "MODE"];
+	let width: Vec<usize> =
+		(0..5).map(|i| rows.iter().map(|r| r[i].chars().count()).chain([head[i].len()]).max().unwrap_or(0)).collect();
+	let line = |cells: &[String]| {
+		let cells: Vec<String> = cells.iter().zip(&width).map(|(c, w)| format!("{c:<w$}")).collect();
+		println!("{}", cells.join("  ").trim_end());
+	};
+	line(&head.map(str::to_owned));
+	for r in &rows {
+		line(r);
+	}
+}

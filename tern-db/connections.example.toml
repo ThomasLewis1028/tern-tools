@@ -1,0 +1,41 @@
+# tern-db connections. `tern-db add` writes this file for you; or copy this file to ~/.config/tern-db/connections.toml
+# ($XDG_CONFIG_HOME/tern-db/connections.toml when that is set) and edit it.
+#
+# No passwords here, ever: tern-db reads ~/.pgpass, then the Secret Service keyring, then asks.
+
+[[connection]]
+name = "inventory (db1)"           # unique; what `tern-db open` and the picker call it
+kind = "postgres"              # the only engine so far (default)
+ssh = "db1"                    # optional: an alias from ~/.ssh/config to tunnel through
+host = "localhost"             # as seen from the ssh host (or from here without `ssh`); default "localhost"
+port = 5432                    # default 5432
+database = "inventory"
+user = "inventory"
+read_only = true               # default true: every statement runs in a READ ONLY transaction
+sslmode = "prefer"             # "disable", "prefer" (default) or "require"
+
+# A container with no published port on db1: its address is looked up on db1 at every connect.
+# [[connection]]
+# name = "wiki (db1)"
+# ssh = "db1"
+# container = "wiki-js-db-1"
+# database = "wiki"
+# user = "wiki"
+
+# A direct connection, writable.
+# [[connection]]
+# name = "scratch"
+# host = "127.0.0.1"
+# port = 5433
+# database = "scratch"
+# user = "me"
+# read_only = false
+
+# SQL Server / Azure SQL (see the README, "SQL Server and Azure SQL").
+# [[connection]]
+# name = "lego (work)"
+# kind = "mssql"
+# host = "sql01.corp.example"      # or "shop.database.windows.net"
+# user = "thomas"                  # not used by auth = "entra"
+# auth = "sql"                     # "sql", "windows" (Windows only) or "entra" (az login)
+# read_only = true                 # a classifier plus a rollback wrapper: a guard, not a boundary

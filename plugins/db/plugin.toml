@@ -1,0 +1,7 @@
+schema = 1
+id = "db"
+name = "Database"
+version = "0.1.0"
+description = "Open tern-db (every connection in one window), open one connection, add and manage connections, each in a new tab."
+icon = "database"
+window = "window.luau"

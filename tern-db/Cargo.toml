@@ -1,0 +1,35 @@
+[package]
+name = "tern-db"
+version = "0.1.0"
+edition = "2024"
+description = "A database client for Tern, drawn through the Tern Surface Protocol"
+license = "MIT"
+publish = false
+
+[dependencies]
+tern-sdk = { git = "https://github.com/stencil-hq/tern-sdk", rev = "ee7f1fd6c7f55243327909ac8ad8fbbe02f22fab" }
+postgres = "0.19"
+tokio-postgres-rustls = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# SQL Server (DEC-030). The rustls backend without aws-lc-rs: the provider is the same ring the Postgres driver uses.
+tiberius = { package = "tiberius-ng", version = "=0.13.2", default-features = false, features = ["tds73", "rustls-no-provider", "sql-browser-tokio"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros", "io-util"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+futures-util = { version = "0.3", default-features = false }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+keyring = { version = "4", default-features = false, features = ["v1"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "0.9"
+toml_edit = "0.25"
+thiserror = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+dirs = "6"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects"] }
+# Integrated authentication as the current Windows user (SSPI).
+tiberius = { package = "tiberius-ng", version = "=0.13.2", default-features = false, features = ["winauth"] }
