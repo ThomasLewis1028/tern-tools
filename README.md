@@ -35,6 +35,9 @@ plugin's own data folder. Nothing else to install, no Rust.
 (also runs on Windows on ARM) and macOS on Apple silicon; elsewhere build it with `cargo install` (see the
 [plugin README](plugins/db/README.md)). The trust model is in [DEC-005](docs/decision-log.md) and DEC-006.
 
+Both plugins check once a day for a newer version of themselves (and `db` for the `tern-db` it downloaded) and only ever
+*offer* it: a toast, a `⬆` status segment and a palette command. See DEC-007.
+
 ## Working on it
 
 ```sh

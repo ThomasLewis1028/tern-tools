@@ -95,3 +95,21 @@ echo '.tern/run.json' >> "$(git config --global core.excludesFile || echo ~/.con
 ```
 
 or per repository, in its `.gitignore`.
+
+## Update checks
+
+Once a day at most (when Tern starts, or on the first command of the day) the plugin looks, quietly and in the
+background, for a newer version of this plugin. It never installs anything by itself: a newer version is offered with a toast
+(once per version), a clickable `⬆ …` segment in the status bar (place the **Plugin segments** widget with Edit widgets…)
+and a palette command named for the version.
+
+* **This plugin** is checked with `git ls-remote --tags` (git's own https protocol, not the GitHub REST API) for tags
+  `run-v<x.y.z>`; pre-release tags are ignored. **Update Run plugin to X** runs
+  `tern plugin install --force github.com/ThomasLewis1028/tern-tools/plugins/run` through the `tern` found in `TERN_EXE`, on
+  `PATH` or in the usual install places; the plugin reloads and says "updated to X". That installs the repository's
+  current default branch, which can be newer than the tag. It needs `git`.
+* Only copies installed from git are checked (the ones with a `.tern-origin.json`, which Install… and `tern plugin install`
+  write). A copy made with `tern plugin link`, or copied by hand, never checks and never offers anything.
+* **Check for … updates now** ignores the daily limit and also says when everything is up to date.
+  **Turn … update checks off / on** stops the daily check (the manual one still works). The setting and the last check time
+  live in the plugin's data folder (`kv.json`).

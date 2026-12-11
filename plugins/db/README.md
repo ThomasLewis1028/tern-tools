@@ -15,7 +15,10 @@ or `tern plugin install github.com/ThomasLewis1028/tern-tools/plugins/db`; from 
 | Open tern-db | a new tab with every connection in the sidebar |
 | Add database connection… | a tab with the add-connection form |
 | Manage database connections | a tab with the manage screen |
-| Update tern-db | checks for a newer release and replaces the downloaded copy |
+| Update tern-db | checks for a newer release and replaces the downloaded copy; named "Update tern-db to X" when one is known |
+| Update Database plugin to X | only when a newer plugin version is known |
+| Check for Database updates now (plugin and tern-db) | ignores the daily limit |
+| Turn Database update checks off / on | |
 
 ## Getting tern-db
 
@@ -60,7 +63,26 @@ version they started with.
 
 What the download trusts, and what it does not protect against, is in
 [DEC-005](../../docs/decision-log.md#dec-005---the-db-plugin-downloads-tern-db-from-github-and-checks-it-against-the-releases-sums) and
-[DEC-006](../../docs/decision-log.md#dec-006---the-db-plugin-downloads-from-githubcom-urls-not-the-rest-api).
+[DEC-006](../../docs/decision-log.md#dec-006---the-db-plugin-downloads-from-githubcom-urls-not-the-rest-api); the update checks are [DEC-007](../../docs/decision-log.md#dec-007---update-checks-offer-and-never-install).
+
+## Update checks
+
+Once a day at most (when Tern starts, or on the first command of the day) the plugin looks, quietly and in the
+background, for a newer version of this plugin and for the tern-db it downloaded. It never installs anything by itself: a newer version is offered with a toast
+(once per version), a clickable `⬆ …` segment in the status bar (place the **Plugin segments** widget with Edit widgets…)
+and a palette command named for the version.
+
+* **tern-db** is checked only when the copy in use is the one this plugin downloaded: the same redirect of `https://github.com/ThomasLewis1028/tern-tools/releases/latest` that **Update tern-db** reads (headers only, no API). A `tern-db` from your `PATH`, cargo or the checkout is never checked or offered.
+* **This plugin** is checked with `git ls-remote --tags` (git's own https protocol, not the GitHub REST API) for tags
+  `db-v<x.y.z>`; pre-release tags are ignored. **Update Database plugin to X** runs
+  `tern plugin install --force github.com/ThomasLewis1028/tern-tools/plugins/db` through the `tern` found in `TERN_EXE`, on
+  `PATH` or in the usual install places; the plugin reloads and says "updated to X". That installs the repository's
+  current default branch, which can be newer than the tag. It needs `git`.
+* Only copies installed from git are checked (the ones with a `.tern-origin.json`, which Install… and `tern plugin install`
+  write). A copy made with `tern plugin link`, or copied by hand, never checks and never offers anything.
+* **Check for … updates now** ignores the daily limit and also says when everything is up to date.
+  **Turn … update checks off / on** stops the daily check (the manual one still works). The setting and the last check time
+  live in the plugin's data folder (`kv.json`).
 
 ## Connections
 
@@ -71,5 +93,5 @@ Tern starts there.
 ## For tests
 
 `TERN_DB_GITHUB_API` (replaces `https://api.github.com`) and `TERN_DB_GITHUB_WEB` (replaces `https://github.com`), set in
-Tern's environment, let a local stand-in server play GitHub over plain http. Either one also skips `gh`. Nothing else reads
-them.
+Tern's environment, let a local stand-in server play GitHub over plain http. Either one also skips `gh`. For the update checks: `TERN_TOOLS_REPO_URL` (replaces the repository URL for `git ls-remote`) and
+`TERN_TOOLS_PLUGIN_SOURCE` (a directory with one folder per plugin, replacing the install source). Nothing else reads them.

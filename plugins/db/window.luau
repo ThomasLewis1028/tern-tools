@@ -12,6 +12,7 @@
 -- starts there.
 
 local install = require("./lib/install")
+local updates = require("./lib/updates")
 
 local LIST_TIMEOUT_MS = 8000
 
@@ -96,7 +97,16 @@ local function open_tab(cx, name: string, args: string)
 	end)
 end
 
-tern.command({
+local function command(def)
+	local run = def.run
+	def.run = function(cx)
+		updates.touch(cx)
+		run(cx)
+	end
+	tern.command(def)
+end
+
+command({
 	id = "open",
 	title = "Open database…",
 	icon = "database",
@@ -143,7 +153,7 @@ tern.command({
 	end,
 })
 
-tern.command({
+command({
 	id = "window",
 	title = "Open tern-db",
 	icon = "database",
@@ -152,7 +162,7 @@ tern.command({
 	end,
 })
 
-tern.command({
+command({
 	id = "add",
 	title = "Add database connection…",
 	icon = "plus",
@@ -161,7 +171,7 @@ tern.command({
 	end,
 })
 
-tern.command({
+command({
 	id = "manage",
 	title = "Manage database connections",
 	icon = "settings",
@@ -170,11 +180,30 @@ tern.command({
 	end,
 })
 
-tern.command({
-	id = "update",
-	title = "Update tern-db",
-	icon = "download",
-	run = function(cx)
-		install.update(cx)
-	end,
+-- Daily update checks that only offer (lib/updates.luau): the plugin itself, and the tern-db this plugin downloaded.
+updates.setup({
+	package = "db",
+	name = "Database",
+	binary = {
+		name = "tern-db",
+		installed = install.downloaded_version,
+		latest = install.check_latest,
+		command = {
+			id = "update",
+			title = "Update tern-db",
+			icon = "download",
+			run = function(cx)
+				install.update(cx)
+			end,
+		},
+	},
 })
+install.on_change = updates.refresh
+
+tern.chrome.status(function(_pane)
+	local segments = updates.segments()
+	if #segments == 0 then
+		return nil
+	end
+	return segments
+end)

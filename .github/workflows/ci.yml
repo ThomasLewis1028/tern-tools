@@ -55,3 +55,12 @@ jobs:
       # The integration suites that need a database, sshd or container are #[ignore]d and stay skipped here.
       - name: cargo test
         run: cargo test --locked
+
+  # Each plugin installs alone, so each carries its own copy of the shared update-check module.
+  plugin-copies:
+    name: shared plugin code is identical
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: plugins/db/lib/updates.luau equals plugins/run/lib/updates.luau
+        run: diff -u plugins/db/lib/updates.luau plugins/run/lib/updates.luau

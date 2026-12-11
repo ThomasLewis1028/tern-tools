@@ -19,6 +19,7 @@
 local util = require("./lib/util")
 local config = require("./lib/config")
 local detect = require("./lib/detect")
+local updates = require("./lib/updates")
 
 local PICK = "plugin.run.pick"
 local STOP_WAIT_MS = 5000
@@ -447,6 +448,7 @@ end
 
 local function with_root(fn)
 	return function(cx)
+		updates.touch(cx)
 		local root = current_root(cx)
 		if root == nil then
 			no_project(cx)
@@ -682,7 +684,7 @@ end)
 
 -- Pure: reads only the caches above. Every change to them calls
 -- `tern.chrome.refresh()`, which drops Tern's per-input cache of this result.
-tern.chrome.status(function(pane)
+local function run_segments(pane)
 	local cwd = pane.cwd
 	if cwd == nil or cwd == "" then
 		return nil
@@ -706,4 +708,20 @@ tern.chrome.status(function(pane)
 		return { { text = "▶ " .. name .. " · running", tone = "accent", command = PICK } }
 	end
 	return { { text = "▶ " .. name, command = PICK } }
+end
+
+-- Update offers (lib/updates.luau) come after the run segment, in any pane.
+tern.chrome.status(function(pane)
+	local segments = run_segments(pane) or {}
+	for _, segment in updates.segments() do
+		table.insert(segments, segment)
+	end
+	if #segments == 0 then
+		return nil
+	end
+	return segments
 end)
+
+-- Daily update checks that only offer: the plugin itself.
+updates.setup({ package = "run", name = "Run" })
+

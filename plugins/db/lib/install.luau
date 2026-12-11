@@ -133,6 +133,15 @@ local function downloaded(): any
 	return nil
 end
 
+-- The version of the copy this plugin downloaded, nil when there is none (or its file is gone).
+function install.downloaded_version(): string?
+	local copy = downloaded()
+	if copy and tern.fs.exists(copy.path) then
+		return copy.version
+	end
+	return nil
+end
+
 -- Where tern-db may be, in the order to try. A candidate with no `path` is "whatever PATH finds".
 local function candidates(): { any }
 	local found = { { source = "path" } }
@@ -564,6 +573,9 @@ local function fetch_plan(cx, plan, ext: string, target: string, verb: string, d
 							tern.kv.set(KV_KEY, { version = version, path = binary, target = target })
 							prune(expected:sub(1, 12))
 							busy = false
+							if install.on_change then
+								install.on_change()
+							end
 							cx7:toast("success", "tern-db " .. version .. " " .. verb, binary)
 							done({ program = binary, source = "downloaded", version = version }, cx7)
 						end)
@@ -658,6 +670,26 @@ function install.download(cx, done)
 		fetch_plan(cx2, plan, ext, target, "installed", done)
 	end)
 end
+
+-- For the daily update check (lib/updates.luau): cb(version|nil, cx) with the newest tern-db version from the redirect of
+-- /releases/latest, only when the copy in use is the downloaded one; nil otherwise and on any failure. Never the REST API.
+function install.check_latest(cx, cb)
+	install.resolve(cx, function(found, cx2)
+		if not found or found.source ~= "downloaded" then
+			cb(nil, cx2)
+			return
+		end
+		latest_version(cx2, function(version, _fallback, err, cx3)
+			if err then
+				tern.log.debug("tern-db update check failed", err)
+			end
+			cb(version, cx3)
+		end)
+	end)
+end
+
+-- Set by the window half: called after a tern-db was downloaded or updated.
+install.on_change = nil
 
 -- The picker shown when there is no tern-db: one row, "Download tern-db". done(found, cx) runs once it is installed.
 function install.offer(cx, done)

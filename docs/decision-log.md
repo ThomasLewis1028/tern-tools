@@ -224,3 +224,54 @@ rejected: the failure is the normal path for shared IPs.
 them the download falls back to the API; it works again from the first release built with this workflow. `TERN_DB_GITHUB_WEB`
 (tests only, beside `TERN_DB_GITHUB_API`) points the web URLs at a stand-in server and allows plain http; either variable
 set also skips `gh`.
+
+## DEC-007 - Update checks offer and never install
+
+**Date:** 2026-12-11
+**Status:** Decided
+
+The `db` and `run` plugins (db 0.2.2, run 0.1.1) look for newer versions themselves, because Tern has no update command
+and users otherwise stay on whatever they first installed. They only ever **offer**; nothing is downloaded or installed
+until the user runs the command.
+
+* **When:** at most once every 24 hours per machine (`last_check` in the plugin's `tern.kv`), started asynchronously on
+  `window_start`, by a timer right after the plugin loads (a reload does not emit `window_start`) and on a plugin
+  command, in case neither fired. A failed check (offline, no `git`) is silent, logged at debug, and retried after an
+  hour. A `Check for … updates now` command ignores the window and reports "up to date" too. Per plugin, `Turn update
+  checks off / on` stores a flag in `tern.kv` (default on) that stops the scheduled checks only.
+* **The binary (db only):** only the copy the plugin downloaded, and only when it is the one in use; a `PATH`, cargo or
+  checkout `tern-db` is never checked or offered. The check is the web one from DEC-006: the redirect of
+  `releases/latest` read with `curl --head`, parsed for `tern-db-v<semver>`. No REST API, so no rate limit.
+* **The plugin itself:** `git ls-remote --tags <repo> 'refs/tags/<package>-v*'` (git's own protocol over https, not
+  the REST API); the highest plain `x.y.z` tag is compared with `version` in the plugin's own `plugin.toml`, because
+  `tern.plugin` does not expose it. Pre-release tags are ignored.
+* **Origin gate:** only a copy with `.tern-origin.json` next to `plugin.toml` (written by `tern plugin install` from git)
+  checks or offers anything. A linked development copy, or one copied by hand, skips everything.
+* **The offer:** one toast per new version (the last notified version is stored, so it is not repeated daily), a status
+  segment `⬆ tern-db X` / `⬆ <package> plugin X` that runs the update when clicked (the user has the Plugin segments
+  widget placed), and a palette command whose title carries the version ("Update tern-db to X", "Update Database plugin
+  to X"). Toasts have no buttons (`cx:toast(level, text, sub)` takes text only), so the segment and the palette are the
+  actions.
+* **Updating the plugin:** `tern plugin install --force github.com/ThomasLewis1028/tern-tools/plugins/<package>`
+  through `tern.process`, with `tern` found from `TERN_EXE`, then the login shell's `PATH`, then the usual places per OS
+  (each candidate is run with `--version`). Failures are shown verbatim. The install reloads the plugin, so the toast
+  after success may never be seen: the running VM records the installed version in `tern.kv` and the new VM's first timer
+  says "updated to X". The install takes the default branch's current contents, which can be ahead of the tag.
+* **One shared file:** `lib/updates.luau` is the same in `plugins/db` and `plugins/run`, since each installs alone. CI
+  fails when the two copies differ.
+
+**Why offer-only:** a plugin that replaces its own code or a binary behind the user's back is a surprise on a work
+machine, and the one-line install already exists; the cost of asking is one click.
+
+**Why not the REST API:** DEC-006: 60 requests an hour per IP, shared by a whole office. `git ls-remote` and the
+`releases/latest` redirect are ordinary github.com requests.
+
+**Alternatives considered:** Checking on every start - rejected: a network call per launch for nothing. A background
+timer that keeps polling - rejected: once a day is the whole point. Auto-installing patch releases - rejected: see
+above. Reading the version from the API - rejected: rate limits. Comparing the commit instead of a tag - rejected:
+`main` moves between releases, and the tags are the releases.
+
+**Consequences:** Only a real Tern shows how `TERN_EXE` and the `tern` lookup behave on Windows and macOS; the candidate
+list for those is a guess. The offered "plugin X" is a tag, while the install brings the branch tip. A plugin installed
+by `tern plugin install ./dir` has no origin file and is never checked. The test-only variables are
+`TERN_TOOLS_REPO_URL` and `TERN_TOOLS_PLUGIN_SOURCE`.
