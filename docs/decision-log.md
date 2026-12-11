@@ -87,3 +87,99 @@ coworker would need repository access and a credential helper before the first i
 **Consequences:** Everything committed is world-readable, so a secret scan runs before every push; the first one
 (grep-based, gitleaks is not installed) found nothing. Homelab names in examples were replaced with generic ones.
 
+
+## DEC-004 - CI on every push, releases per package tag, tern-db as static musl, SHA256SUMS beside it
+
+**Date:** 2026-12-11
+**Status:** Decided
+
+Two GitHub Actions workflows. `ci.yml` runs on pushes to `main` and on pull requests: `cargo fmt --check`,
+`cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` on `ubuntu-latest` and `windows-latest`
+(MSVC), with the cargo registry and `target/` cached. The `#[ignore]`d integration suites (they need PostgreSQL, SQL
+Server, an sshd or a container) stay skipped. `release.yml` runs on the tags `tern-db-v*`, `run-v*` and `db-v*`; a first
+job fails the run unless the tag's version equals the version in that package's manifest (`tern-db/Cargo.toml`,
+`plugins/run/plugin.toml`, `plugins/db/plugin.toml`), and a suffix (`-rc.1`) makes a pre-release.
+
+* **`tern-db-v<semver>`** builds release binaries for `x86_64-unknown-linux-musl`, `x86_64-pc-windows-msvc` and
+  `aarch64-apple-darwin`, runs each and requires `tern-db --version` to print the tag's version, and publishes
+  `tern-db-<version>-<target>.tar.gz` (`.zip` on Windows), each holding the binary, `LICENSE` and `README.md`, plus a
+  `SHA256SUMS` file (`sha256sum` format, one line per archive) and generated notes.
+* **`run-v…` / `db-v…`** publish `<plugin>-<version>.zip`, the plugin folder, for a pinned copy to install as a directory.
+* Permissions: workflows default to `contents: read`; only the two publishing jobs get `contents: write`. The only
+  credential is the run's `GITHUB_TOKEN`; no other secrets exist. Actions are pinned to major tags (`actions/checkout@v4`,
+  `cache@v4`, `upload-artifact@v4`, `download-artifact@v4`), and the toolchain comes from the runner's own `rustup`, so no
+  third-party action runs with the token.
+
+**Why musl for Linux:** `tern-db` has no C library dependency besides what `ring` compiles itself (TLS is rustls, the
+keyring is `zbus`), so a fully static binary costs nothing and runs on any distribution whatever its glibc, which a
+coworker's machine or a container may not match. Built in a `rust:1-bookworm` container with `musl-tools` it compiled
+cleanly on the first try (about 25 s with a warm registry), came out as a 14 MB `static-pie` executable, and printed its
+version and ran `list --json` on this (glibc) host. The gnu-on-ubuntu-22.04 fallback was therefore not needed.
+
+**Why a checksum file and a fixed asset name:** the `db` plugin (DEC-005) finds the asset for an OS and CPU by name and
+verifies it against `SHA256SUMS`, so the names `tern-db-<version>-<target>.<ext>` and the sums file are an interface,
+not an accident of the workflow: changing either breaks every installed plugin's download.
+
+**Alternatives considered:**
+* gnu Linux build on an old Ubuntu - kept only as the fallback; static is strictly more portable and needed no changes.
+* A pre-built binary inside the plugin folder (so the Install box alone would do) - rejected: three platform binaries
+  of 10+ MB each in a git repository, copied into every install and watched by Tern for changes.
+* Release-please or cargo-dist - rejected for now: three packages tagged by hand is a small, readable workflow, and
+  both would need changes to follow the per-package tags.
+* Bicep (suggested earlier) - not applicable: it is Azure infrastructure-as-code, not a CI system.
+
+**Consequences:** macOS is Apple silicon only; there is no Intel Mac, Linux aarch64 or Windows ARM64 build (Windows on
+ARM runs the x86-64 binary emulated). Binaries are not code-signed or notarized. A binary fetched with `curl` carries
+neither macOS's quarantine attribute nor Windows' mark-of-the-web, so Gatekeeper and SmartScreen should not intervene
+for the plugin's download; a browser-downloaded archive will be flagged, and the user has to allow it. Only a real
+GitHub run can prove the Windows and macOS builds and Windows clippy; the Linux fmt/clippy/test and the musl build were
+run locally in containers. A version bump in `tern-db/Cargo.toml` needs a `cargo build` so `Cargo.lock` follows, or the
+`--locked` release build fails.
+
+## DEC-005 - The db plugin downloads tern-db from GitHub and checks it against the release's sums
+
+**Date:** 2026-12-11
+**Status:** Decided
+
+Tern's Install box copies a plugin folder and nothing else, so the `db` plugin (0.2.0) gets the `tern-db` binary itself.
+It looks for one on the login shell's `PATH`, in `~/.cargo/bin`, in its own downloaded copy
+(`<plugin data>/bin/<version>/`, recorded in `tern.kv`) and in the checkout's `target/release`, in that order. With none,
+every db command offers **Download tern-db**; **Update tern-db** replaces the downloaded copy with a newer release and
+leaves a `PATH`, cargo or checkout copy alone, saying so.
+
+The download is: one request to `GET /repos/ThomasLewis1028/tern-tools/releases` (never polled, one per command;
+403/429 are reported as a rate limit with the reset time); the highest `tern-db-v<x.y.z>` release that is not a draft or
+pre-release; `curl` for the archive and for `SHA256SUMS` (Tern's `tern.fetch` caps a body at 16 MiB and cannot write a
+file), only over https from `https://github.com/ThomasLewis1028/tern-tools/releases/download/…` with redirects limited
+to https; the archive's SHA-256 (`sha256sum`, else `shasum -a 256`; `certutil -hashfile`, else PowerShell
+`Get-FileHash`) compared with its line in `SHA256SUMS`; `tar` to unpack (on Windows the System32 `tar.exe` and
+`curl.exe` by full path, since Git for Windows puts a GNU `tar` that cannot read zip ahead of them); `chmod +x`; and
+a final `tern-db --version` that must equal the release's version. A mismatch, a missing sum, a failed unpack or a
+binary that will not run deletes what was fetched, installs nothing and shows the reason. Each version has its own
+directory, so a running tab's binary is never overwritten (Windows cannot replace a running `.exe`); older ones are
+removed after a successful install.
+
+**Trust model:** the binary is trusted exactly as far as GitHub's release assets of this repository and TLS to
+github.com are. The checksum comes from the same release as the archive, so it catches a truncated or corrupted download
+and a mirror or proxy that alters only the archive, and it makes a half-finished upload fail loudly. It does **not**
+protect against someone who can publish a release or edit its assets (they can replace the sums too), against a
+compromised GitHub account or Actions run, or against a TLS interception that the operating system's trust store
+accepts. There is no signature, no pinned key and no reproducible-build check. This is the same trust a user places in
+`cargo install --git` or in the plugin itself, whose Lua runs with the user's account. The plugin runs only the file it
+extracted, only after the check, and only a copy under its own data folder.
+
+**Why:** a coworker without Rust has to get a working database client from one pasted line. Pre-releases are skipped so a
+`-rc` tag never reaches someone who just asked for the newest.
+
+**Alternatives considered:**
+* Verifying a detached signature (minisign, Sigstore) - rejected for now: it needs a key to guard and a verifier on every
+  machine, for a small private audience; the sums file leaves room to add one later.
+* `tern.fetch` for the archive - rejected: 16 MiB cap and no file output.
+* An update check at startup - rejected: it would be polling GitHub; the user asks.
+* Overwriting one `bin/tern-db` in place - rejected: breaks on Windows while a tab runs it, and a failed download would
+  leave nothing.
+
+**Consequences:** `TERN_DB_GITHUB_API` (tests only) points the plugin at a stand-in server and relaxes the https and host
+checks; nothing else reads it. No download exists for platforms DEC-004 does not build, and the plugin says so with the
+`cargo install` line. Unauthenticated GitHub API use is limited to 60 requests an hour per address, which a shared office
+IP can exhaust; the message says when it lifts.

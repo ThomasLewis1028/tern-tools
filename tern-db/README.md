@@ -13,15 +13,20 @@ cargo install --path tern-db            # from the tern-tools checkout: puts ter
 tern plugin link plugins/db             # adds "Open database…" to Tern's palette
 ```
 
-Without a checkout: `cargo install --git https://github.com/ThomasLewis1028/tern-tools tern-db`, then
-`tern plugin install github.com/ThomasLewis1028/tern-tools/plugins/db`. Rust is only needed to build: the result is one
-native binary with no runtime, so a built binary can be copied to another machine of the same OS instead.
+Without a checkout, paste `github.com/ThomasLewis1028/tern-tools/plugins/db` into Tern's Preferences › Plugins › Install…
+and use **Download tern-db** when the plugin offers it: it fetches the newest
+[release](https://github.com/ThomasLewis1028/tern-tools/releases) for your OS (Linux x86-64, Windows x86-64, macOS on
+Apple silicon), checks its SHA-256 and unpacks it. The release archives (`tern-db-<version>-<target>.tar.gz`, `.zip` on
+Windows, with a `SHA256SUMS` file) also work by hand: unpack, put `tern-db` on your `PATH`. Or build it:
+`cargo install --git https://github.com/ThomasLewis1028/tern-tools tern-db`. Rust is only needed to build: the result is
+one native binary with no runtime, so a built binary can be copied to another machine of the same OS instead.
 
-The plugin looks for the binary on your login shell's `PATH`, then in `~/.cargo/bin`, then in the checkout's
-`target/release`, so `cargo build --release` is enough while developing. Without the plugin, run
+The plugin looks for the binary on your login shell's `PATH`, then in `~/.cargo/bin`, then in the copy it downloaded,
+then in the checkout's `target/release`, so `cargo build --release` is enough while developing. Without the plugin, run
 `tern-db` (all connections) or `tern-db open 'connection name'` in any Tern pane.
 
-Everything the program links is Rust (TLS is rustls): the binary needs only glibc and can be copied to a server.
+Everything the program links is Rust (TLS is rustls). The Linux release is a fully static musl build that runs on any
+distribution; a `cargo install` build on Linux needs only glibc.
 
 ## The window
 

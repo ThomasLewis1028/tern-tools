@@ -4,16 +4,18 @@
 -- them. "Add database connection…" and "Manage database connections" open `tern-db add` and `tern-db connections`
 -- in a tab of their own.
 --
--- tern-db itself is a standalone program (cargo install --path tern-db, from the tern-tools checkout): this plugin
--- only starts it. It looks for the binary on the login shell's PATH, then in ~/.cargo/bin, then in the checkout's
--- target/release. The connections, their ssh tunnels and their passwords are tern-db's.
--- On Windows it looks for tern-db.exe (PATH, then %USERPROFILE%\.cargo\bin, then target\release) and writes the tab's
--- command line for PowerShell, which is the shell Tern starts there.
+-- tern-db itself is a standalone program: this plugin only starts it. lib/install.luau finds it (login shell's PATH,
+-- ~/.cargo/bin, the copy this plugin downloaded into its data folder, the checkout's target/release) and, when there is
+-- none, offers "Download tern-db": the newest GitHub release, checked against its SHA-256 sums. "Update tern-db" does
+-- the same for a downloaded copy. The connections, their ssh tunnels and their passwords are tern-db's.
+-- On Windows it looks for tern-db.exe and writes the tab's command line for PowerShell, which is the shell Tern
+-- starts there.
+
+local install = require("./lib/install")
 
 local LIST_TIMEOUT_MS = 8000
 
 local WINDOWS = tern.runtime.os == "windows"
-local PLAIN = if WINDOWS then "tern-db.exe" else "tern-db"
 
 -- One argument quoted for the pane's login shell: POSIX single quotes, or PowerShell's (a quote is doubled).
 local function quote(s: string): string
@@ -31,41 +33,17 @@ local function invoke(program: string): string
 	return quote(program)
 end
 
--- Where tern-db may be, in the order to try. `false` is "whatever PATH finds".
-local function candidates(): { any }
-	local found = { false }
-	local home = if WINDOWS then tern.getenv("USERPROFILE") else tern.getenv("HOME")
-	local cargo = tern.getenv("CARGO_HOME")
-	if cargo and cargo ~= "" then
-		table.insert(found, cargo .. "/bin/" .. PLAIN)
-	elseif home and home ~= "" then
-		table.insert(found, home .. "/.cargo/bin/" .. PLAIN)
-	end
-	-- The linked package is <repo>/plugins/db; the workspace builds into <repo>/target.
-	table.insert(found, tern.plugin.dir .. "/../../target/release/" .. PLAIN)
-	return found
-end
-
 -- The first line of a process's complaint, for a toast.
 local function first_line(text: string): string
 	local line = text:match("[^\r\n]+")
 	return if line then line else "no output"
 end
 
--- Runs `tern-db list --json` with the first candidate that starts; calls done(connections, bin, cx)
+-- Runs `tern-db list --json` with the tern-db that install finds (or downloads); calls done(connections, program, cx)
 -- or reports why not.
 local function list(cx, done)
-	local tried = candidates()
-	local function attempt(i: number)
-		if i > #tried then
-			cx:toast("error", "tern-db is not installed", "Run `cargo install --path .` in the tern-db repository.")
-			return
-		end
-		local bin = tried[i]
-		if bin and not tern.fs.exists(bin) then
-			return attempt(i + 1)
-		end
-		local program = if bin then bin else PLAIN
+	install.ensure(cx, function(found, cx1)
+		local program = found.program
 		local ok, err = pcall(tern.process.run, { program, "list", "--json" }, { timeout_ms = LIST_TIMEOUT_MS }, function(result, cx2)
 			if result.status ~= 0 then
 				cx2:toast("error", "tern-db list failed", first_line(result.stderr))
@@ -79,11 +57,9 @@ local function list(cx, done)
 			done(connections, program, cx2)
 		end)
 		if not ok then
-			-- Not found or not executable: try the next place.
-			attempt(i + 1)
+			cx1:toast("error", "tern-db would not start", tostring(err))
 		end
-	end
-	attempt(1)
+	end)
 end
 
 -- `list --json` says which file each connection came from; `open` gets the same file, whatever
@@ -101,26 +77,23 @@ local function describe(c: any): string
 	return where .. " · " .. tostring(c.database) .. " · " .. mode
 end
 
--- Where tern-db is, for the commands that do not need `list`: the first candidate that exists, else whatever PATH finds.
-local function locate(): string
-	for _, bin in candidates() do
-		if bin and tern.fs.exists(bin) then
-			return bin
-		end
-	end
-	return PLAIN
-end
-
--- Opens `tern-db <args>` in a new tab named `name`. `config` is the connections file to give it, when one is known.
-local function open_tab(cx, name: string, args: string, config: string?)
+-- Opens `<program> <args>` in a new tab named `name`. `config` is the connections file to give it, when one is known.
+local function launch(cx, program: string, name: string, args: string, config: string?)
 	local flag = if config and config ~= "" then " --config " .. quote(config) else ""
 	local tab, err = cx.layout:tab({
 		name = name,
-		launch = { command = invoke(locate()) .. flag .. " " .. args },
+		launch = { command = invoke(program) .. flag .. " " .. args },
 	})
 	if err then
 		cx:toast("error", if tab then name .. " opened incomplete" else name .. " not opened", err)
 	end
+end
+
+-- Finds tern-db (offering the download when it is missing), then opens it in a tab.
+local function open_tab(cx, name: string, args: string)
+	install.ensure(cx, function(found, cx2)
+		launch(cx2, found.program, name, args, nil)
+	end)
 end
 
 tern.command({
@@ -151,10 +124,10 @@ tern.command({
 					return
 				end
 				if item.kind == "add" then
-					open_tab(cx3, "Add database connection", "add", config)
+					launch(cx3, program, "Add database connection", "add", config)
 					return
 				elseif item.kind == "manage" then
-					open_tab(cx3, "Database connections", "connections", config)
+					launch(cx3, program, "Database connections", "connections", config)
 					return
 				end
 				local name = item.connection.name
@@ -175,7 +148,7 @@ tern.command({
 	title = "Open tern-db",
 	icon = "database",
 	run = function(cx)
-		open_tab(cx, "Databases", "open", nil)
+		open_tab(cx, "Databases", "open")
 	end,
 })
 
@@ -184,7 +157,7 @@ tern.command({
 	title = "Add database connection…",
 	icon = "plus",
 	run = function(cx)
-		open_tab(cx, "Add database connection", "add", nil)
+		open_tab(cx, "Add database connection", "add")
 	end,
 })
 
@@ -193,6 +166,15 @@ tern.command({
 	title = "Manage database connections",
 	icon = "settings",
 	run = function(cx)
-		open_tab(cx, "Database connections", "connections", nil)
+		open_tab(cx, "Database connections", "connections")
+	end,
+})
+
+tern.command({
+	id = "update",
+	title = "Update tern-db",
+	icon = "download",
+	run = function(cx)
+		install.update(cx)
 	end,
 })
