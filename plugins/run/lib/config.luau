@@ -298,7 +298,7 @@ end
 function config.line(root: string, c: Config, target: any?): (string, string)
 	local x = config.expand(root, c)
 	local cwd = util.resolve(root, if x.cwd == "" then "." else x.cwd)
-	local line = shell.line({
+	local line, guessed = shell.line({
 		cwd = cwd,
 		clear = true,
 		before = util.trim(x.before),
@@ -306,7 +306,7 @@ function config.line(root: string, c: Config, target: any?): (string, string)
 		program = x.program,
 		raw_args = util.trim(x.args),
 	}, target or DEFAULT_TARGET)
-	return line, cwd
+	return line, cwd, guessed
 end
 
 -- What the configuration runs, for lists and previews: `KEY=v program args`

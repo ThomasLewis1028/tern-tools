@@ -188,24 +188,30 @@ local function pane_info(cx, id: number?): any
 	return if ok then pane else nil
 end
 
--- The shell a pane runs, as { family, flavor } (lib/shell.luau): from the pane's own program, else Settings › Shell.
--- A run pane that is busy reports the running program, not its shell, so what was seen at the prompt is remembered.
+-- The shell a pane runs, as { family, flavor, known, guess } (lib/shell.luau): Settings › Shell, else the pane's own
+-- program, read once the shell is up (a pane that has only just been created reports no program, or its launcher). A run
+-- pane that is busy reports the running program, not its shell, so what was seen at the prompt is remembered. Returns the
+-- target and a description of what it was made from.
 local shell_targets: { [number]: any } = {}
 
-local function shell_target(cx, id: number, pane: any): any
+local function shell_target(cx, id: number, pane: any): (any, string)
 	local program = if pane then pane.program else nil
 	local setting_ok, setting = pcall(function()
 		return cx.settings:get("shell")
 	end)
-	if shell.family_of(program) == nil and shell_targets[id] then
-		return shell_targets[id]
-	end
-	local target = shell.target(tern.runtime.os, program, if setting_ok and type(setting) == "string" then setting else nil)
-	if shell.family_of(program) ~= nil then
+	local setting_text = if setting_ok and type(setting) == "string" then setting else nil
+	local cwd = if pane and type(pane.cwd) == "string" then pane.cwd else nil
+	local target = shell.target(tern.runtime.os, program, setting_text, cwd)
+	if not target.known and shell_targets[id] then
+		target = shell_targets[id]
+	elseif target.known then
 		shell_targets[id] = target
 	end
-	return target
+	return target, shell.describe(tern.runtime.os, program, setting_text, cwd, target)
 end
+
+local HINT_TITLE = "Couldn't tell which shell this is"
+local HINT_SUB = "Set Settings › General › Shell. Use Show shell detection and send what it says."
 
 local function focused_cwd(cx): string?
 	local p = pane_info(cx, cx.session:focused())
@@ -282,8 +288,9 @@ local function send_line(cx, pane: number, line: string, root: string, name: str
 	remember_line(root, name, line)
 end
 
--- Types `line` into a freshly split shell once it shows its prompt.
-local function when_ready(pane: number, line: string, root: string, name: string, waited: number)
+-- Types the line `build(cx, pane_info)` makes into a freshly split shell once it shows its prompt. The shell is detected
+-- by `build` then, not when the pane was split.
+local function when_ready(pane: number, build, root: string, name: string, waited: number)
 	tern.timer(READY_POLL_MS, function(cx)
 		if cx == nil then
 			return
@@ -296,9 +303,12 @@ local function when_ready(pane: number, line: string, root: string, name: string
 			or (p.at_prompt == nil and not p.busy and waited >= 500)
 			or waited >= READY_GIVE_UP_MS
 		if ready then
-			send_line(cx, pane, line, root, name)
+			local line = build(cx, p)
+			if line ~= nil then
+				send_line(cx, pane, line, root, name)
+			end
 		else
-			when_ready(pane, line, root, name, waited + READY_POLL_MS)
+			when_ready(pane, build, root, name, waited + READY_POLL_MS)
 		end
 	end)
 end
@@ -337,12 +347,16 @@ local function launch(cx, root: string, cfg: any)
 		cx:toast("error", "Can't run " .. cfg.name, "Working directory " .. util.tilde(cwd) .. " doesn't exist")
 		return
 	end
-	-- The line is written for the pane's shell, so it is built once that pane is known.
-	local function line_for(target: any): string?
-		local ok, line = pcall(config.line, root, cfg, target)
+	-- The line is written for the pane's shell, so it is built once that shell is known (a new pane: when it is ready).
+	local function line_for(cx2, target: any, seen: string): string?
+		tern.log.debug("shell detection for " .. cfg.name, seen)
+		local ok, line, guessed = pcall(config.line, root, cfg, target)
 		if not ok then
-			cx:toast("error", "Can't run " .. cfg.name, util.message(line))
+			cx2:toast("error", "Can't run " .. cfg.name, util.message(line))
 			return nil
+		end
+		if guessed then
+			cx2:toast("info", HINT_TITLE, HINT_SUB)
 		end
 		return line
 	end
@@ -368,7 +382,8 @@ local function launch(cx, root: string, cfg: any)
 		end
 	end
 	if reuse then
-		local line = line_for(shell_target(cx, id, pane))
+		local target, seen = shell_target(cx, id, pane)
+		local line = line_for(cx, target, seen)
 		if line == nil then
 			return
 		end
@@ -393,11 +408,10 @@ local function launch(cx, root: string, cfg: any)
 		return
 	end
 	remember_pane(root, cfg.name, created)
-	local line = line_for(shell_target(cx, created, pane_info(cx, created)))
-	if line == nil then
-		return
-	end
-	when_ready(created, line, root, cfg.name, 0)
+	when_ready(created, function(cx2, p)
+		local target, seen = shell_target(cx2, created, p)
+		return line_for(cx2, target, seen)
+	end, root, cfg.name, 0)
 end
 
 local function run_config(cx, root: string, cfg: any)
@@ -758,6 +772,17 @@ tern.chrome.status(function(pane)
 	end
 	return segments
 end)
+
+tern.command({
+	id = "shell-info",
+	title = "Show shell detection",
+	icon = "terminal",
+	run = function(cx)
+		local id = cx.session:focused()
+		local _, seen = shell_target(cx, id, pane_info(cx, id))
+		cx:toast("info", "Shell detection (focused pane)", seen)
+	end,
+})
 
 -- Daily update checks that only offer: the plugin itself.
 updates.setup({ package = "run", name = "Run" })

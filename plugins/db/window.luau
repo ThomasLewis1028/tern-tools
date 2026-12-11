@@ -59,23 +59,34 @@ local function describe(c: any): string
 	return where .. " · " .. tostring(c.database) .. " · " .. mode
 end
 
--- The shell a pane runs: { family, flavor } (lib/shell.luau), from the pane's own program, else Settings › Shell.
-local function shell_target(cx, pane_id: number)
-	local program = nil
-	local ok, info = pcall(function()
-		return cx.session:pane(pane_id)
-	end)
-	if ok and info then
-		program = info.program
+-- The shell a pane runs (lib/shell.luau): the target { family, flavor, known, guess }, plus what it was made from. Read
+-- once the shell is up: a pane that has only just been created reports no program, or its launcher.
+local function detect_shell(cx, pane_id: number?)
+	local program, cwd = nil, nil
+	if pane_id then
+		local ok, info = pcall(function()
+			return cx.session:pane(pane_id)
+		end)
+		if ok and info then
+			program = info.program
+			cwd = info.cwd
+		end
 	end
 	local setting_ok, setting = pcall(function()
 		return cx.settings:get("shell")
 	end)
-	return shell.target(tern.runtime.os, program, if setting_ok and type(setting) == "string" then setting else nil)
+	local setting_text = if setting_ok and type(setting) == "string" then setting else nil
+	local cwd_text = if type(cwd) == "string" then cwd else nil
+	local target = shell.target(tern.runtime.os, program, setting_text, cwd_text)
+	return target, shell.describe(tern.runtime.os, program, setting_text, cwd_text, target)
 end
 
--- Types `line` into `pane` once its shell shows a prompt (typed earlier, a slow shell start would eat or mangle it).
-local function type_when_ready(pane_id: number, line: string, waited: number)
+local HINT_TITLE = "Couldn't tell which shell this is"
+local HINT_SUB = "Set Settings › General › Shell. Use Show shell detection and send what it says."
+
+-- Types the line `build(cx, target)` makes into `pane` once its shell shows a prompt (typed earlier, a slow shell start
+-- would eat or mangle it). The shell is detected then, not when the pane was made.
+local function type_when_ready(pane_id: number, name: string, build, waited: number)
 	tern.timer(READY_POLL_MS, function(cx)
 		if cx == nil then
 			return
@@ -90,8 +101,18 @@ local function type_when_ready(pane_id: number, line: string, waited: number)
 			or (info.at_prompt == nil and not info.busy and waited >= 500)
 			or waited >= READY_GIVE_UP_MS
 		if not ready then
-			type_when_ready(pane_id, line, waited + READY_POLL_MS)
+			type_when_ready(pane_id, name, build, waited + READY_POLL_MS)
 			return
+		end
+		local target, seen = detect_shell(cx, pane_id)
+		tern.log.debug("shell detection for " .. name, seen)
+		local built, line, guessed = pcall(build, target)
+		if not built then
+			cx:toast("error", name .. " not opened", tostring(line))
+			return
+		end
+		if guessed then
+			cx:toast("info", HINT_TITLE, HINT_SUB)
 		end
 		local sent, err = pcall(function()
 			cx:run(pane_id, line .. "\r")
@@ -117,22 +138,21 @@ local function launch(cx, program: string, name: string, args: { any }, config: 
 			cx.layout:name_tab(info.tab, name)
 		end)
 	end
-	local target = shell_target(cx, pane_id)
-	local words = {}
-	if type(config) == "string" and config ~= "" then
-		-- tern-db is a Windows program on Windows, also under WSL, so only Git Bash's spelling of the path changes.
-		table.insert(words, "--config")
-		table.insert(words, { q = if target.flavor == "wsl" then config else shell.path(target.flavor, config) })
+	local function build(target)
+		local words = {}
+		if type(config) == "string" and config ~= "" then
+			-- tern-db is a Windows program on Windows, also under WSL, so only Git Bash's spelling of the path changes
+			-- (and with an unknown shell, forward slashes are what Git Bash, PowerShell and cmd all accept).
+			local flavor = if target.guess then "msys" else target.flavor
+			table.insert(words, "--config")
+			table.insert(words, { q = if flavor == "wsl" then config else shell.path(flavor, config) })
+		end
+		for _, a in args do
+			table.insert(words, a)
+		end
+		return shell.line({ program = program, args = words }, target)
 	end
-	for _, a in args do
-		table.insert(words, a)
-	end
-	local ok, line = pcall(shell.line, { program = program, args = words }, target)
-	if not ok then
-		cx:toast("error", name .. " not opened", tostring(line))
-		return
-	end
-	type_when_ready(pane_id, line, 0)
+	type_when_ready(pane_id, name, build, 0)
 end
 
 -- Finds tern-db (offering the download when it is missing), then opens it in a tab.
@@ -216,6 +236,16 @@ command({
 	icon = "settings",
 	run = function(cx)
 		open_tab(cx, "Database connections", { "connections" })
+	end,
+})
+
+tern.command({
+	id = "shell-info",
+	title = "Show shell detection",
+	icon = "terminal",
+	run = function(cx)
+		local _, seen = detect_shell(cx, cx.session:focused())
+		cx:toast("info", "Shell detection (focused pane)", seen)
 	end,
 })
 

@@ -94,6 +94,24 @@ exactly what they always got; fish (3.1+), PowerShell 7, Windows PowerShell 5.1,
 Git Bash gets `C:/…` paths and WSL `/mnt/c/…`. `before` and `args` are your own text: write them for the shell you use.
 The Edit block's preview line is always shown in POSIX syntax. See [DEC-008](../../docs/decision-log.md).
 
+## Windows shells
+
+The command is written for the shell the pane really runs, which is worked out when the shell is up (not when the tab is
+made) from Settings › General › Shell, the pane's program and its working directory:
+
+| Shell | How it is recognised | What is typed |
+|---|---|---|
+| **WSL** (`wsl.exe`, the distro's bash) | the setting or program is `wsl`/`wsl.exe`/`System32\bash.exe`, or the pane's directory is `\\wsl.localhost\…`, `\\wsl$\…`, `/mnt/c/…` or another POSIX path that is not a `/c/…` drive path | bash syntax; Windows paths become `/mnt/c/…` (Windows programs run through WSL interop) |
+| **PowerShell 7 / Windows PowerShell 5.1** | program `pwsh`/`powershell` (with or without `.exe`, or a full path) | `& 'C:\…\tern-db.exe' add`, valid in both |
+| **Git Bash / MSYS2 / Cygwin** | program `bash`, `sh`, `git-bash`, `mintty`… with a `C:\…` or `/c/…` directory | bash syntax with `C:/…` paths |
+| **cmd.exe** | program `cmd` | `"C:\…\tern-db.exe" add` |
+
+When Tern reports nothing it can be recognised by, the plugin writes a line every Windows shell reads (an unquoted
+`C:/…/tern-db.exe add`) if the path has nothing to quote, otherwise Windows PowerShell syntax, and says so with a toast. In
+either case, **Settings › General › Shell** overrides the detection (use `wsl.exe`, `pwsh.exe` or a path to Git's
+`bash.exe`). **Show shell detection** in the palette toasts what it saw (program, setting, directory) and what it chose; send
+that when a shell is mis-detected.
+
 ## Keeping `.tern/run.json` out of git
 
 Run configurations are personal (your Godot path, your arguments), so ignore the

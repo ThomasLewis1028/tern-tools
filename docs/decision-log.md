@@ -312,3 +312,33 @@ line, `Settings › Shell` spellings, and how WSL reports itself. PowerShell was
 pwsh pane (it executed).
 The run plugin's project and path logic (`util.*`) is still POSIX-minded: its `.tern/run.json` `before` and `args`
 are the user's own text, and `${root}` substitution quotes POSIX-style.
+
+## DEC-009 - Detect the shell when it is up, and tell WSL from Git Bash by the directory
+
+**Date:** 2026-12-11
+**Status:** Decided (refines DEC-008)
+
+db 0.2.3 still typed PowerShell syntax into bash on Thomas's work laptop. It computed the shell target right after
+`new_tab`, before the shell had started: `PaneInfo.program` is empty or the launcher then, and the Windows fallback was
+PowerShell. His Tern runs **WSL** (`wsl.exe`, the distro's bash), and his coworkers use PowerShell; Git Bash and cmd come
+after those.
+
+* **When:** the target is computed in the ready poll (`at_prompt`), from what the pane reports then, in db for every tab and
+  in run for every newly split pane. The line is built there.
+* **WSL vs Git Bash:** both report `bash`. The flavor comes from every signal: Settings › Shell or the program saying
+  `wsl`/`wsl.exe`/`System32\bash.exe`, or the pane's directory (`shell.cwd_kind`): `\\wsl.localhost\…`, `\\wsl$\…`,
+  `/mnt/c/…` and other POSIX paths that are not `/c/…` mean WSL; `C:\…`, `/c/…`, `/cygdrive/…` mean Git Bash/MSYS/Cygwin.
+  WSL gets `/mnt/c/…` paths (tern-db.exe runs through interop), Git Bash `C:/…`.
+* **Unknown shell on Windows:** no longer PowerShell by default. If the directory looks like WSL's it is taken for WSL's
+  bash. Otherwise a line every shell reads is tried: an unquoted forward-slash program path and words with nothing to
+  quote (`C:/Users/x/tern-db.exe add`), valid in bash, PowerShell 5 and 7 and cmd.exe, but not in WSL (hence the cwd check
+  first). Only when something needs quoting (a user name with a space, a connection name with spaces) or the line needs `cd`
+  and `&&` (every run line) does it use Windows PowerShell syntax, with a toast to set Settings › General › Shell.
+* **Names recognised as posix:** `bash`, `bash.exe`, `sh.exe`, `-bash`, `git-bash.exe`, `mintty`, `msys2_shell`, and any path
+  to them; PowerShell as `pwsh`/`powershell` with or without `.exe`.
+* **Diagnostics:** `Show shell detection` in each plugin's palette toasts the program, setting and directory it saw and the
+  family and flavor it chose; the choice is also logged at debug level when a line is typed.
+
+**Consequences:** A WSL pane whose directory Tern still reports as a Windows path (before the shell's first prompt report)
+and whose setting is empty would be read as Git Bash; the setting `wsl.exe` fixes that, and the detection toast shows what
+happened. The polyglot form is untested in cmd.exe (forward-slash program path) and on Windows altogether.

@@ -209,6 +209,133 @@ eq(
 )
 raises("a bad environment variable name", function() return shell.line({ program = "x", env = { ["A B"] = "1" } }, POSIX) end, "bad environment variable name")
 
+-- ---------------------------------------------------------------- every name a Git Bash pane may report
+
+for _, name in {
+	"bash", "bash.exe", "sh.exe", "git-bash.exe", "mintty", "mintty.exe", "-bash", "BASH.EXE",
+	"C:\\Program Files\\Git\\usr\\bin\\bash.exe",
+	"C:\\Program Files\\Git\\bin\\bash.exe",
+	"C:\\Program Files\\Git\\git-bash.exe",
+	"C:\\Program Files\\Git\\usr\\bin\\mintty.exe",
+	"C:\\Users\\Thomas Lewis\\scoop\\apps\\git\\current\\bin\\bash.exe",
+	"/usr/bin/bash", "/bin/sh",
+} do
+	local t = shell.target("windows", name, "")
+	eq("Git Bash name " .. name, t.family .. "/" .. t.flavor .. "/" .. tostring(t.known), "posix/msys/true")
+end
+
+-- ---------------------------------------------------------------- unknown shell, and when it is read
+
+-- A pane that has only just been created: no program, or the launcher. Reading it then guesses on Windows...
+for _, early in { "", "launcher" } do
+	local t = shell.target("windows", early, "")
+	eq("early pane is unknown on Windows: " .. early, t.known, false)
+	eq("early pane is a guess on Windows: " .. early, t.guess, true)
+end
+eq("a nil program on Windows is unknown", shell.target("windows", nil, nil).known, false)
+-- ...and reading it again once the shell is up finds bash.
+local ready = shell.target("windows", "bash", "")
+eq("ready pane is Git Bash", ready.family .. "/" .. ready.flavor .. "/" .. tostring(ready.known) .. "/" .. tostring(ready.guess), "posix/msys/true/false")
+eq("unknown off Windows is posix, not a guess", shell.target("linux", "", "").guess, false)
+eq("unknown off Windows is posix", shell.target("linux", "", "").family, "posix")
+eq("known shells are not guesses", shell.target("windows", "pwsh", "").guess, false)
+eq(
+	"describe",
+	shell.describe("windows", "", "", "", shell.target("windows", "", "")),
+	'os=windows program="" setting="" cwd="" -> powershell/native (shell unknown, guessed)'
+)
+eq(
+	"describe a known shell",
+	shell.describe("windows", "bash.exe", "", "C:\\Users\\t", shell.target("windows", "bash.exe", "", "C:\\Users\\t")),
+	'os=windows program="bash.exe" setting="" cwd="C:\\\\Users\\\\t" -> posix/msys'
+)
+
+-- ---------------------------------------------------------------- the line every shell reads
+
+local GUESS = shell.target("windows", "", "")
+local function guessed(spec)
+	local line, fell_back = shell.line(spec, GUESS)
+	return line .. "|" .. tostring(fell_back)
+end
+eq("polyglot: the bug report's program", guessed({ program = EXE, args = { "add" } }), "C:/Users/tlewis2/AppData/Local/Tern/plugin-data/db/bin/1271baf00115/tern-db.exe add|false")
+eq("polyglot: forward slashes already", guessed({ program = "C:/tools/tern-db.exe", args = { "connections" } }), "C:/tools/tern-db.exe connections|false")
+eq("polyglot: a program on PATH", guessed({ program = "tern-db.exe", args = { "open" } }), "tern-db.exe open|false")
+eq(
+	"polyglot: a config path and a plain name",
+	guessed({ program = "C:\\tools\\tern-db.exe", args = { "--config", { q = "C:/Users/t/.config/tern-db/connections.toml" }, "open", { q = "klods" } } }),
+	"C:/tools/tern-db.exe --config C:/Users/t/.config/tern-db/connections.toml open klods|false"
+)
+eq(
+	"a user name with a space takes the PowerShell fallback",
+	guessed({ program = "C:\\Users\\Thomas Lewis\\AppData\\Local\\Tern\\tern-db.exe", args = { "add" } }),
+	"& 'C:\\Users\\Thomas Lewis\\AppData\\Local\\Tern\\tern-db.exe' add|true"
+)
+eq("a connection name with spaces takes the fallback", guessed({ program = "C:/t/tern-db.exe", args = { "open", { q = "klods (ds1)" } } }), "& 'C:/t/tern-db.exe' open 'klods (ds1)'|true")
+eq("a backslash config path takes the fallback", guessed({ program = "C:/t/tern-db.exe", args = { "--config", { q = "C:\\Users\\t\\c.toml" } } }), "& 'C:/t/tern-db.exe' --config 'C:\\Users\\t\\c.toml'|true")
+eq("a ~/ program takes the fallback", guessed({ program = "~/bin/x" }), "& ($HOME + '/bin/x')|true")
+eq(
+	"a run line always takes the fallback (it needs cd and &&)",
+	guessed({ cwd = "C:\\My Game", clear = true, program = "C:\\Godot\\Godot.exe", raw_args = "--path ." }),
+	"Set-Location -LiteralPath 'C:\\My Game'; if ($?) { Clear-Host; if ($?) { & 'C:\\Godot\\Godot.exe' --path . } }|true"
+)
+eq("env forces the fallback", guessed({ program = "C:/t/x.exe", env = { A = "1" } }):sub(-5), "|true")
+eq("a known shell is never a fallback", select(2, shell.line({ program = EXE, args = { "add" } }, shell.target("windows", "bash", ""))), false)
+eq("known Git Bash line", (shell.line({ program = EXE, args = { "add" } }, shell.target("windows", "bash", ""))), "'C:/Users/tlewis2/AppData/Local/Tern/plugin-data/db/bin/1271baf00115/tern-db.exe' add")
+
+-- ---------------------------------------------------------------- WSL or Git Bash: both report "bash"
+
+for cwd, want in {
+	["\\\\wsl.localhost\\Ubuntu\\home\\thomas"] = "wsl", ["\\\\wsl$\\Ubuntu\\home\\thomas"] = "wsl", ["\\\\WSL.LOCALHOST\\Debian"] = "wsl",
+	["//wsl.localhost/Ubuntu/home/t"] = "wsl", ["/mnt/c/Users/t"] = "wsl", ["/mnt/d"] = "wsl", ["/home/thomas"] = "wsl", ["/"] = "wsl", ["/usr/bin"] = "wsl",
+	["C:\\Users\\t"] = "windows", ["c:/Users/t"] = "windows", ["D:"] = "windows", ["/c/Users/t"] = "windows", ["/d"] = "windows", ["/cygdrive/c/Users/t"] = "windows",
+} do
+	eq("cwd kind " .. cwd, shell.cwd_kind(cwd), want)
+end
+eq("cwd kind of a share", shell.cwd_kind("\\\\server\\share\\x"), nil)
+eq("cwd kind of nothing", shell.cwd_kind(""), nil)
+eq("cwd kind of nil", shell.cwd_kind(nil), nil)
+eq("cwd kind of a relative path", shell.cwd_kind("projects/x"), nil)
+
+local function tc(program, setting, cwd)
+	local t = shell.target("windows", program, setting, cwd)
+	return t.family .. "/" .. t.flavor .. "/" .. (if t.known then "known" elseif t.inferred then "inferred" elseif t.guess then "guess" else "default")
+end
+-- Thomas's work Tern: wsl.exe, whose pane reports bash and a WSL path.
+eq("WSL: bash with a \\wsl.localhost cwd", tc("bash", "", "\\\\wsl.localhost\\Ubuntu\\home\\thomas"), "posix/wsl/known")
+eq("WSL: bash with a POSIX cwd", tc("bash", "", "/home/thomas/work"), "posix/wsl/known")
+eq("WSL: bash with a /mnt cwd", tc("bash", "", "/mnt/c/Users/t"), "posix/wsl/known")
+eq("WSL: the setting says wsl.exe, the cwd is a Windows path", tc("bash", "wsl.exe", "C:\\Users\\t"), "posix/wsl/known")
+eq("WSL: the setting is a path to wsl.exe", tc("bash", "C:\\Windows\\System32\\wsl.exe -d Ubuntu", ""), "posix/wsl/known")
+eq("WSL: the program says wsl", tc("wsl.exe", "", "C:\\Users\\t"), "posix/wsl/known")
+eq("WSL: System32 bash.exe", tc("C:\\Windows\\System32\\bash.exe", "", ""), "posix/wsl/known")
+eq("Git Bash: bash with a drive cwd", tc("bash", "", "C:\\Users\\t"), "posix/msys/known")
+eq("Git Bash: bash with an MSYS drive cwd", tc("bash.exe", "", "/c/Users/t"), "posix/msys/known")
+eq("Git Bash: bash and no cwd yet", tc("bash", "", nil), "posix/msys/known")
+eq("Git Bash by setting, drive cwd", tc("bash", "C:\\Program Files\\Git\\bin\\bash.exe", "D:\\src"), "posix/msys/known")
+eq("unknown program, WSL cwd: bash in WSL is inferred", tc("", "", "\\\\wsl.localhost\\Ubuntu\\home\\t"), "posix/wsl/inferred")
+eq("unknown program, /home cwd: inferred WSL", tc(nil, nil, "/home/t"), "posix/wsl/inferred")
+eq("unknown program, drive cwd: a guess", tc("", "", "C:\\Users\\t"), "powershell/native/guess")
+eq("unknown program, no cwd: a guess", tc("", "", nil), "powershell/native/guess")
+eq("inferred WSL is never the polyglot", (shell.line({ program = EXE, args = { "add" } }, shell.target("windows", "", "", "/home/t"))), "'/mnt/c/Users/tlewis2/AppData/Local/Tern/plugin-data/db/bin/1271baf00115/tern-db.exe' add")
+eq("a WSL pane gets /mnt/c paths for tern-db.exe", (shell.line({ program = EXE, args = { "add" } }, shell.target("windows", "bash", "", "\\\\wsl.localhost\\Ubuntu\\home\\t"))), "'/mnt/c/Users/tlewis2/AppData/Local/Tern/plugin-data/db/bin/1271baf00115/tern-db.exe' add")
+eq("a drive-cwd unknown shell still gets the polyglot", (shell.line({ program = EXE, args = { "add" } }, shell.target("windows", "", "", "C:\\Users\\t"))), "C:/Users/tlewis2/AppData/Local/Tern/plugin-data/db/bin/1271baf00115/tern-db.exe add")
+eq("off Windows the cwd changes nothing", tostring(shell.target("linux", "bash", "", "/home/t").flavor), "native")
+
+-- PowerShell panes, which is what coworkers use: recognised from the program once the shell is up.
+for _, name in {
+	"pwsh", "pwsh.exe", "C:\\Program Files\\PowerShell\\7\\pwsh.exe", "C:\\Users\\Thomas Lewis\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe",
+} do
+	eq("PowerShell 7 program " .. name, tc(name, "", "C:\\Users\\t"), "pwsh/native/known")
+end
+for _, name in {
+	"powershell", "powershell.exe", "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "POWERSHELL.EXE",
+} do
+	eq("Windows PowerShell program " .. name, tc(name, "", "C:\\Users\\t"), "powershell/native/known")
+end
+eq("cmd program", tc("cmd.exe", "", "C:\\Users\\t"), "cmd/native/known")
+eq("PowerShell in a WSL directory stays PowerShell", tc("pwsh.exe", "", "\\\\wsl.localhost\\Ubuntu\\home\\t"), "pwsh/native/known")
+eq("the db line in PowerShell 7 and 5.1 is the same", (shell.line({ program = EXE, args = { "add" } }, shell.target("windows", "pwsh.exe", "", "C:\\x"))), (shell.line({ program = EXE, args = { "add" } }, shell.target("windows", "powershell.exe", "", "C:\\x"))))
+
 if failures > 0 then
 	error(string.format("%d of %d shell tests failed", failures, count), 0)
 end
