@@ -336,6 +336,23 @@ eq("cmd program", tc("cmd.exe", "", "C:\\Users\\t"), "cmd/native/known")
 eq("PowerShell in a WSL directory stays PowerShell", tc("pwsh.exe", "", "\\\\wsl.localhost\\Ubuntu\\home\\t"), "pwsh/native/known")
 eq("the db line in PowerShell 7 and 5.1 is the same", (shell.line({ program = EXE, args = { "add" } }, shell.target("windows", "pwsh.exe", "", "C:\\x"))), (shell.line({ program = EXE, args = { "add" } }, shell.target("windows", "powershell.exe", "", "C:\\x"))))
 
+-- ---------------------------------------------------------------- tern-db.exe through WSL interop
+
+local WSL_TARGET = shell.target("windows", "bash", "wsl.exe", "/home/thomas")
+local WSL_LINE = shell.line({ program = EXE, args = { "--tsp-stdio", "add" } }, WSL_TARGET)
+eq("wsl line", WSL_LINE, "'/mnt/c/Users/tlewis2/AppData/Local/Tern/plugin-data/db/bin/1271baf00115/tern-db.exe' --tsp-stdio add")
+eq(
+	"wsl raw tty wrapper (bash)",
+	shell.raw_tty(WSL_LINE, WSL_TARGET.family),
+	"stty raw -echo; '/mnt/c/Users/tlewis2/AppData/Local/Tern/plugin-data/db/bin/1271baf00115/tern-db.exe' --tsp-stdio add; s=$?; stty sane; [ \"$s\" = 0 ] || echo \"exit status $s\""
+)
+eq("wsl raw tty wrapper (fish)", shell.raw_tty("'x' --tsp-stdio add", "fish"), "stty raw -echo; 'x' --tsp-stdio add; stty sane")
+eq(
+	"wsl line with a config path and a name",
+	shell.line({ program = EXE, args = { "--tsp-stdio", "--config", { q = "C:\\Users\\t\\c.toml" }, "open", { q = "Sales & Ops" } } }, WSL_TARGET),
+	"'/mnt/c/Users/tlewis2/AppData/Local/Tern/plugin-data/db/bin/1271baf00115/tern-db.exe' --tsp-stdio --config 'C:\\Users\\t\\c.toml' open 'Sales & Ops'"
+)
+
 if failures > 0 then
 	error(string.format("%d of %d shell tests failed", failures, count), 0)
 end

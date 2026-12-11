@@ -30,7 +30,7 @@ local function first_line(text: string): string
 	return if line then line else "no output"
 end
 
--- Runs `tern-db list --json` with the tern-db that install finds (or downloads); calls done(connections, program, cx)
+-- Runs `tern-db list --json` with the tern-db that install finds (or downloads); calls done(connections, found, cx)
 -- or reports why not.
 local function list(cx, done)
 	install.ensure(cx, function(found, cx1)
@@ -45,7 +45,7 @@ local function list(cx, done)
 				cx2:toast("error", "tern-db list gave no JSON", first_line(result.stdout))
 				return
 			end
-			done(connections, program, cx2)
+			done(connections, found, cx2)
 		end)
 		if not ok then
 			cx1:toast("error", "tern-db would not start", tostring(err))
@@ -57,6 +57,22 @@ local function describe(c: any): string
 	local where = if type(c.ssh) == "string" then "via " .. c.ssh else tostring(c.host) .. ":" .. tostring(c.port)
 	local mode = if c.read_only == false then "read-write" else "read-only"
 	return where .. " · " .. tostring(c.database) .. " · " .. mode
+end
+
+-- Whether version text "1.2.3" is at least a.b.c.
+local function at_least(version: string?, a: number, b: number, c: number): boolean
+	local x, y, z = string.match(version or "", "^(%d+)%.(%d+)%.(%d+)")
+	if not x then
+		return false
+	end
+	local have = { tonumber(x), tonumber(y), tonumber(z) }
+	local want = { a, b, c }
+	for i = 1, 3 do
+		if have[i] ~= want[i] then
+			return have[i] > want[i]
+		end
+	end
+	return true
 end
 
 -- The shell a pane runs (lib/shell.luau): the target { family, flavor, known, guess }, plus what it was made from. Read
@@ -126,7 +142,7 @@ end
 -- Opens a tab named `name` with a shell and runs `<program> <args>` in it, written for that shell. `args` are words
 -- after the program: plain strings are quoted when needed, { q = text } always. `config` is the connections file to
 -- give it, when one is known.
-local function launch(cx, program: string, name: string, args: { any }, config: string?)
+local function launch(cx, found: any, name: string, args: { any }, config: string?)
 	local pane_id = cx.layout:new_tab({})
 	if pane_id == nil then
 		cx:toast("error", name .. " not opened", "The tab could not be opened")
@@ -140,6 +156,16 @@ local function launch(cx, program: string, name: string, args: { any }, config: 
 	end
 	local function build(target)
 		local words = {}
+		-- tern-db.exe started from WSL gets pipes, not a console, so it speaks TSP over stdin and stdout (0.1.3+), and the
+		-- WSL pty in front of the pipes is made raw for as long as it runs.
+		-- (TERN_DB_TEST_WSL=1, tests only: take any posix pane for a WSL one, to run the stdio mode on Linux.)
+		local wsl = target.flavor == "wsl" or tern.getenv("TERN_DB_TEST_WSL") == "1"
+		if wsl then
+			if not at_least(found.version, 0, 1, 3) then
+				error("tern-db " .. tostring(found.version) .. " cannot draw through WSL. Update tern-db (WSL needs 0.1.3 or newer).", 0)
+			end
+			table.insert(words, "--tsp-stdio")
+		end
 		if type(config) == "string" and config ~= "" then
 			-- tern-db is a Windows program on Windows, also under WSL, so only Git Bash's spelling of the path changes
 			-- (and with an unknown shell, forward slashes are what Git Bash, PowerShell and cmd all accept).
@@ -150,7 +176,11 @@ local function launch(cx, program: string, name: string, args: { any }, config: 
 		for _, a in args do
 			table.insert(words, a)
 		end
-		return shell.line({ program = program, args = words }, target)
+		local line, guessed = shell.line({ program = found.program, args = words }, target)
+		if wsl then
+			line = shell.raw_tty(line, target.family)
+		end
+		return line, guessed
 	end
 	type_when_ready(pane_id, name, build, 0)
 end
@@ -158,7 +188,7 @@ end
 -- Finds tern-db (offering the download when it is missing), then opens it in a tab.
 local function open_tab(cx, name: string, args: { any })
 	install.ensure(cx, function(found, cx2)
-		launch(cx2, found.program, name, args, nil)
+		launch(cx2, found, name, args, nil)
 	end)
 end
 
@@ -176,7 +206,7 @@ command({
 	title = "Open database…",
 	icon = "database",
 	run = function(cx)
-		list(cx, function(connections, program, cx2)
+		list(cx, function(connections, found, cx2)
 			local items = {}
 			for _, c in connections do
 				table.insert(items, { label = c.name, detail = describe(c), icon = "database", connection = c })
@@ -199,14 +229,14 @@ command({
 					return
 				end
 				if item.kind == "add" then
-					launch(cx3, program, "Add database connection", { "add" }, config)
+					launch(cx3, found, "Add database connection", { "add" }, config)
 					return
 				elseif item.kind == "manage" then
-					launch(cx3, program, "Database connections", { "connections" }, config)
+					launch(cx3, found, "Database connections", { "connections" }, config)
 					return
 				end
 				local name = item.connection.name
-				launch(cx3, program, name, { "open", { q = name } }, item.connection.config)
+				launch(cx3, found, name, { "open", { q = name } }, item.connection.config)
 			end)
 		end)
 	end,

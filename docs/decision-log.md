@@ -342,3 +342,39 @@ after those.
 **Consequences:** A WSL pane whose directory Tern still reports as a Windows path (before the shell's first prompt report)
 and whose setting is empty would be read as Git Bash; the setting `wsl.exe` fixes that, and the detection toast shows what
 happened. The polyglot form is untested in cmd.exe (forward-slash program path) and on Windows altogether.
+
+## DEC-010 - tern-db speaks TSP over pipes for WSL (`--tsp-stdio`)
+
+**Date:** 2026-12-11
+**Status:** Decided
+
+With Settings › Shell set to WSL, db 0.2.3 typed the right line into the right shell and `tern-db.exe` still refused:
+"tern-db add and connections draw through the Tern Surface Protocol: run them in a Tern pane." A Windows program started
+from WSL through interop gets pipes, not a console. The SDK's `Session::connect` needs one (`GetConsoleMode` on stdin and
+stdout), and even with one, a console host in between can answer the DA1 probe before Tern answers `hello`.
+
+**Investigated first: launch without a shell.** `tern new tab|split [--cwd DIR] [--keep-open] -- COMMAND…` takes an argv, but
+in a headless daemon with Settings › Shell set to fish the process tree was `tern daemon → fish -c /usr/bin/sleep 777 →
+sleep`: the argv is joined and run through the user's shell, so under WSL it is `wsl.exe` → bash `-c` and the same interop
+pipes. The plugin API has no argv launch either (`Launch` is `cwd`, a shell `command` string, and a plugin block). There is
+no shell-free path, so the Windows program itself has to cope.
+
+**Decision (tern-db 0.1.3, db 0.2.5):** `tern-db --tsp-stdio` (or `TERN_DB_TSP_STDIO=1`) runs the SDK's session over a
+`Terminal` on stdin/stdout (`Session::with_terminal`): a reader thread gives the SDK a timed read, the DA1 probe is not
+sent and a DA1 answer is dropped (Tern's `hello` reply is the only handshake, five seconds), nothing is restored on exit,
+the size comes from TSP resize events, and `tern-db add` hands over to `tern-db open` with the flag kept. With no reply it
+exits 2 with a message of its own. For a WSL pane (Windows + wsl flavor) the plugin types
+`stty raw -echo; '/mnt/c/…/tern-db.exe' --tsp-stdio add; s=$?; stty sane; …` (fish: without the status) and refuses a
+tern-db older than 0.1.3 with "Update tern-db (WSL needs 0.1.3+)". Other targets are unchanged. Windows authentication
+(SSPI) keeps working because the Windows build runs.
+
+**Rejected:**
+* **Swapping Settings › Shell for one tab** (set the setting to PowerShell, open the tab, set it back): it rewrites the
+  user's `settings.json` twice, races other windows, and overrides a deliberate WSL choice.
+* **The Linux build inside WSL:** no SSPI, a separate configuration, and WSL's networking in front of VPN and SQL Server.
+
+**Consequences:** The relay is untested on a real WSL: headless on Linux it was exercised with `cat | tern-db --tsp-stdio | cat`
+in a Tern pane (pipes on both sides of the program, the pty raw), where the form drew, took keys and re-laid itself out when
+the pane was split. What WSL's interop does to bytes, how Ctrl-C reaches a raw pty, and whether `wsl.exe` inserts its own
+console host that answers DA1 are for the laptop. A plugin cannot see tern-db's "run them in a Tern pane" message, so the
+README says what it means.

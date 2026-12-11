@@ -36,10 +36,19 @@ made) from Settings › General › Shell, the pane's program and its working di
 
 | Shell | How it is recognised | What is typed |
 |---|---|---|
-| **WSL** (`wsl.exe`, the distro's bash) | the setting or program is `wsl`/`wsl.exe`/`System32\bash.exe`, or the pane's directory is `\\wsl.localhost\…`, `\\wsl$\…`, `/mnt/c/…` or another POSIX path that is not a `/c/…` drive path | bash syntax; Windows paths become `/mnt/c/…` (`tern-db.exe` runs through WSL interop) |
+| **WSL** (`wsl.exe`, the distro's bash) | the setting or program is `wsl`/`wsl.exe`/`System32\bash.exe`, or the pane's directory is `\\wsl.localhost\…`, `\\wsl$\…`, `/mnt/c/…` or another POSIX path that is not a `/c/…` drive path | bash syntax; Windows paths become `/mnt/c/…`; `tern-db.exe` runs through WSL interop with `--tsp-stdio` (below) |
 | **PowerShell 7 / Windows PowerShell 5.1** | program `pwsh`/`powershell` (with or without `.exe`, or a full path) | `& 'C:\…\tern-db.exe' add`, valid in both |
 | **Git Bash / MSYS2 / Cygwin** | program `bash`, `sh`, `git-bash`, `mintty`… with a `C:\…` or `/c/…` directory | bash syntax with `C:/…` paths |
 | **cmd.exe** | program `cmd` | `"C:\…\tern-db.exe" add` |
+
+**WSL and `--tsp-stdio`.** A Windows program started from WSL gets pipes, not a console, so `tern-db.exe` cannot find a
+terminal to speak the Tern Surface Protocol on ("run them in a Tern pane"). For a WSL pane the plugin therefore types
+`stty raw -echo; '/mnt/c/…/tern-db.exe' --tsp-stdio add; s=$?; stty sane; …`: `--tsp-stdio` (or `TERN_DB_TSP_STDIO=1`) makes
+tern-db speak TSP over plain stdin and stdout, `stty` keeps the WSL pty from cooking or echoing the bytes, and a failing
+exit status is printed. That needs **tern-db 0.1.3 or newer**: with an older one the plugin refuses ("Update tern-db (WSL
+needs 0.1.3+)"). If you still see "run them in a Tern pane" in a WSL tab, the installed `tern-db.exe` is older than 0.1.3 or
+the line was not the one above (use Show shell detection). Windows authentication keeps working, because it is the Windows
+build that runs.
 
 When Tern reports nothing it can be recognised by, the plugin writes a line every Windows shell reads (an unquoted
 `C:/…/tern-db.exe add`) if the path has nothing to quote, otherwise Windows PowerShell syntax, and says so with a toast. In
@@ -118,6 +127,8 @@ and a palette command named for the version.
 Tern starts there.
 
 ## For tests
+
+`TERN_DB_TEST_WSL=1` makes every posix pane count as WSL, so the stdio mode can be exercised on Linux.
 
 `TERN_DB_GITHUB_API` (replaces `https://api.github.com`) and `TERN_DB_GITHUB_WEB` (replaces `https://github.com`), set in
 Tern's environment, let a local stand-in server play GitHub over plain http. Either one also skips `gh`. For the update checks: `TERN_TOOLS_REPO_URL` (replaces the repository URL for `git ls-remote`) and
