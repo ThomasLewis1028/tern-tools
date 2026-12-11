@@ -1,6 +1,6 @@
 [package]
 name = "tern-db"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "A database client for Tern, drawn through the Tern Surface Protocol"
 license = "MIT"
