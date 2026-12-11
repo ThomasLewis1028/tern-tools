@@ -8,7 +8,8 @@
 -- ~/.cargo/bin, the copy this plugin downloaded into its data folder, the checkout's target/release) and, when there is
 -- none, offers "Download tern-db": the newest GitHub release, checked against its SHA-256 sums. "Update tern-db" does
 -- the same for a downloaded copy. The connections, their ssh tunnels and their passwords are tern-db's.
--- On Windows it looks for tern-db.exe.
+-- On Windows it looks for tern-db.exe, except in a tab whose shell is WSL: there the Linux build runs inside WSL (it is
+-- found, downloaded and updated there, lib/install.luau; DEC-011), sharing %APPDATA%\tern-db\connections.toml.
 --
 -- A tab is opened as a plain shell and, once that shows its prompt, the command is typed into it, written in the language
 -- of the shell the pane really runs (lib/shell.luau: bash, zsh, fish, PowerShell, cmd, nushell; Git Bash and WSL get
@@ -28,51 +29,6 @@ local READY_GIVE_UP_MS = 10000
 local function first_line(text: string): string
 	local line = text:match("[^\r\n]+")
 	return if line then line else "no output"
-end
-
--- Runs `tern-db list --json` with the tern-db that install finds (or downloads); calls done(connections, found, cx)
--- or reports why not.
-local function list(cx, done)
-	install.ensure(cx, function(found, cx1)
-		local program = found.program
-		local ok, err = pcall(tern.process.run, { program, "list", "--json" }, { timeout_ms = LIST_TIMEOUT_MS }, function(result, cx2)
-			if result.status ~= 0 then
-				cx2:toast("error", "tern-db list failed", first_line(result.stderr))
-				return
-			end
-			local decoded_ok, connections = pcall(tern.json.decode, result.stdout)
-			if not decoded_ok or type(connections) ~= "table" then
-				cx2:toast("error", "tern-db list gave no JSON", first_line(result.stdout))
-				return
-			end
-			done(connections, found, cx2)
-		end)
-		if not ok then
-			cx1:toast("error", "tern-db would not start", tostring(err))
-		end
-	end)
-end
-
-local function describe(c: any): string
-	local where = if type(c.ssh) == "string" then "via " .. c.ssh else tostring(c.host) .. ":" .. tostring(c.port)
-	local mode = if c.read_only == false then "read-write" else "read-only"
-	return where .. " · " .. tostring(c.database) .. " · " .. mode
-end
-
--- Whether version text "1.2.3" is at least a.b.c.
-local function at_least(version: string?, a: number, b: number, c: number): boolean
-	local x, y, z = string.match(version or "", "^(%d+)%.(%d+)%.(%d+)")
-	if not x then
-		return false
-	end
-	local have = { tonumber(x), tonumber(y), tonumber(z) }
-	local want = { a, b, c }
-	for i = 1, 3 do
-		if have[i] ~= want[i] then
-			return have[i] > want[i]
-		end
-	end
-	return true
 end
 
 -- The shell a pane runs (lib/shell.luau): the target { family, flavor, known, guess }, plus what it was made from. Read
@@ -95,6 +51,115 @@ local function detect_shell(cx, pane_id: number?)
 	local cwd_text = if type(cwd) == "string" then cwd else nil
 	local target = shell.target(tern.runtime.os, program, setting_text, cwd_text)
 	return target, shell.describe(tern.runtime.os, program, setting_text, cwd_text, target)
+end
+
+-- Tests only: the path of a stand-in for wsl.exe. Every pane then counts as WSL, on any OS, and the stand-in is what runs.
+local TEST_WSL = tern.getenv("TERN_DB_TEST_WSL")
+if TEST_WSL == "" then
+	TEST_WSL = nil
+end
+
+-- The WSL a new tab will run, or nil. `w` as lib/install.luau wants it: { exe, distro, name, mnt }. Decided before the
+-- tab exists: from Settings › Shell when it names WSL (`wsl.exe`, `wsl.exe -d Ubuntu`, System32\bash.exe), else, when
+-- the setting is empty, from the pane that has focus (a WSL tab, or one in a \\wsl.localhost\… directory).
+local function wsl_context(cx)
+	local exe = TEST_WSL or "wsl.exe"
+	local setting = nil
+	local ok, value = pcall(function()
+		return cx.settings:get("shell")
+	end)
+	if ok and type(value) == "string" and value ~= "" then
+		setting = value
+	end
+	if not TEST_WSL then
+		if tern.runtime.os ~= "windows" then
+			return nil
+		end
+		local target = nil
+		if setting then
+			target = shell.target(tern.runtime.os, nil, setting, nil)
+		else
+			local focused_ok, pane_id = pcall(function()
+				return cx.session:focused()
+			end)
+			target = detect_shell(cx, if focused_ok then pane_id else nil)
+		end
+		if target.flavor ~= "wsl" then
+			return nil
+		end
+	end
+	-- `wsl.exe -d Ubuntu`, `--distribution Ubuntu`, `--distribution=Ubuntu`: the distro to reach, else the default one.
+	local name = nil
+	if setting then
+		name = setting:match("%s%-d%s+([^%s\"]+)") or setting:match("%s%-%-distribution[%s=]+([^%s\"]+)")
+	end
+	return {
+		exe = exe,
+		distro = if name then { "-d", name } else nil,
+		name = name,
+		mnt = function(path: string): string
+			return shell.path("wsl", path)
+		end,
+	}
+end
+
+-- The connections file shared with a native Windows tern-db, as WSL spells it: %APPDATA%\tern-db\connections.toml
+-- (/mnt/c/Users/<you>/AppData/Roaming/tern-db/connections.toml). The folder is made when it is missing. Consoles, history
+-- and window state stay in WSL's own XDG folders. nil when there is no %APPDATA%.
+local function shared_config(w): string?
+	local appdata = tern.getenv("APPDATA")
+	if not appdata or appdata == "" then
+		return nil
+	end
+	local sep = if appdata:find("\\", 1, true) then "\\" else "/"
+	local dir = appdata .. sep .. "tern-db"
+	pcall(tern.fs.mkdir, dir)
+	return w.mnt(dir .. sep .. "connections.toml")
+end
+
+-- Notes which tern-db this command is about (the one inside WSL, or the native one) and returns the WSL context.
+local function enter(cx)
+	local w = wsl_context(cx)
+	install.use_wsl(w)
+	return w
+end
+
+-- Runs `tern-db list --json` with the tern-db that install finds (or downloads; inside WSL in a WSL tab); calls
+-- done(connections, found, cx) or reports why not. `found.default_config` is the connections file to pass when the list
+-- names none (WSL: the shared one).
+local function list(cx, done)
+	local w = enter(cx)
+	local config = if w then shared_config(w) else nil
+	install.ensure(cx, function(found, cx1)
+		found.default_config = config
+		local argv
+		if w then
+			argv = install.wsl_argv(w, found, if config then { "--config", config, "list", "--json" } else { "list", "--json" })
+		else
+			argv = { found.program, "list", "--json" }
+		end
+		local ok, err = pcall(tern.process.run, argv, { timeout_ms = LIST_TIMEOUT_MS }, function(result, cx2)
+			if result.status ~= 0 then
+				cx2:toast("error", "tern-db list failed", first_line(result.stderr))
+				return
+			end
+			local decoded_ok, connections = pcall(tern.json.decode, result.stdout)
+			if not decoded_ok or type(connections) ~= "table" then
+				cx2:toast("error", "tern-db list gave no JSON", first_line(result.stdout))
+				return
+			end
+			done(connections, found, cx2)
+		end)
+		if not ok then
+			cx1:toast("error", "tern-db would not start", tostring(err))
+		end
+	end, w)
+end
+
+local function describe(c: any): string
+	local where = if type(c.ssh) == "string" then "via " .. c.ssh else tostring(c.host) .. ":" .. tostring(c.port)
+	local mode = if c.read_only == false then "read-write" else "read-only"
+	return where .. " · " .. tostring(c.database) .. " · " .. mode
 end
 
 local HINT_TITLE = "Couldn't tell which shell this is"
@@ -156,40 +221,44 @@ local function launch(cx, found: any, name: string, args: { any }, config: strin
 	end
 	local function build(target)
 		local words = {}
-		-- tern-db.exe started from WSL gets pipes, not a console, so it speaks TSP over stdin and stdout (0.1.3+), and the
-		-- WSL pty in front of the pipes is made raw for as long as it runs.
-		-- (TERN_DB_TEST_WSL=1, tests only: take any posix pane for a WSL one, to run the stdio mode on Linux.)
-		local wsl = target.flavor == "wsl" or tern.getenv("TERN_DB_TEST_WSL") == "1"
-		if wsl then
-			if not at_least(found.version, 0, 1, 3) then
-				error("tern-db " .. tostring(found.version) .. " cannot draw through WSL. Update tern-db (WSL needs 0.1.3 or newer).", 0)
+		if found.wsl then
+			-- A tern-db inside WSL, for a posix shell there; the connections file is a /mnt/c path already.
+			if target.flavor ~= "wsl" and not TEST_WSL then
+				error("This tab is not a WSL shell, but tern-db was set up inside WSL. Set Settings › Shell to wsl.exe or use a WSL tab.", 0)
 			end
-			table.insert(words, "--tsp-stdio")
-		end
-		if type(config) == "string" and config ~= "" then
-			-- tern-db is a Windows program on Windows, also under WSL, so only Git Bash's spelling of the path changes
-			-- (and with an unknown shell, forward slashes are what Git Bash, PowerShell and cmd all accept).
-			local flavor = if target.guess then "msys" else target.flavor
-			table.insert(words, "--config")
-			table.insert(words, { q = if flavor == "wsl" then config else shell.path(flavor, config) })
+			local file = if type(config) == "string" and config ~= "" then config else found.default_config
+			if file then
+				table.insert(words, "--config")
+				table.insert(words, { q = file })
+			end
+		else
+			if target.flavor == "wsl" then
+				error("This tab runs WSL, where tern-db.exe cannot draw (DEC-011). Set Settings › Shell to wsl.exe: the plugin then installs tern-db inside WSL.", 0)
+			end
+			if type(config) == "string" and config ~= "" then
+				-- Only Git Bash's spelling of the path changes (and with an unknown shell, forward slashes are what Git
+				-- Bash, PowerShell and cmd all accept).
+				local flavor = if target.guess then "msys" else target.flavor
+				table.insert(words, "--config")
+				table.insert(words, { q = shell.path(flavor, config) })
+			end
 		end
 		for _, a in args do
 			table.insert(words, a)
 		end
-		local line, guessed = shell.line({ program = found.program, args = words }, target)
-		if wsl then
-			line = shell.raw_tty(line, target.family)
-		end
-		return line, guessed
+		return shell.line({ program = found.program, args = words }, target)
 	end
 	type_when_ready(pane_id, name, build, 0)
 end
 
 -- Finds tern-db (offering the download when it is missing), then opens it in a tab.
 local function open_tab(cx, name: string, args: { any })
+	local w = enter(cx)
+	local config = if w then shared_config(w) else nil
 	install.ensure(cx, function(found, cx2)
+		found.default_config = config
 		launch(cx2, found, name, args, nil)
-	end)
+	end, w)
 end
 
 local function command(def)
@@ -276,6 +345,17 @@ tern.command({
 	run = function(cx)
 		local _, seen = detect_shell(cx, cx.session:focused())
 		cx:toast("info", "Shell detection (focused pane)", seen)
+		local w = enter(cx)
+		if not w then
+			return
+		end
+		install.resolve_wsl(cx, w, function(found, cx2)
+			if found then
+				cx2:toast("info", "tern-db runs in WSL: " .. found.program, "version " .. found.version .. (if found.source == "path" then ", on WSL's PATH" else ", installed by this plugin"))
+			else
+				cx2:toast("info", "tern-db runs in WSL: not installed there yet", "Open database… offers the download.")
+			end
+		end)
 	end,
 })
 
@@ -286,13 +366,16 @@ updates.setup({
 	binary = {
 		name = "tern-db",
 		installed = install.downloaded_version,
-		latest = install.check_latest,
+		latest = function(cx, cb)
+			enter(cx)
+			install.check_latest(cx, cb)
+		end,
 		command = {
 			id = "update",
 			title = "Update tern-db",
 			icon = "download",
 			run = function(cx)
-				install.update(cx)
+				install.update(cx, enter(cx))
 			end,
 		},
 	},

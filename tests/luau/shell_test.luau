@@ -336,21 +336,22 @@ eq("cmd program", tc("cmd.exe", "", "C:\\Users\\t"), "cmd/native/known")
 eq("PowerShell in a WSL directory stays PowerShell", tc("pwsh.exe", "", "\\\\wsl.localhost\\Ubuntu\\home\\t"), "pwsh/native/known")
 eq("the db line in PowerShell 7 and 5.1 is the same", (shell.line({ program = EXE, args = { "add" } }, shell.target("windows", "pwsh.exe", "", "C:\\x"))), (shell.line({ program = EXE, args = { "add" } }, shell.target("windows", "powershell.exe", "", "C:\\x"))))
 
--- ---------------------------------------------------------------- tern-db.exe through WSL interop
+-- ---------------------------------------------------------------- tern-db inside WSL
 
 local WSL_TARGET = shell.target("windows", "bash", "wsl.exe", "/home/thomas")
-local WSL_LINE = shell.line({ program = EXE, args = { "--tsp-stdio", "add" } }, WSL_TARGET)
-eq("wsl line", WSL_LINE, "'/mnt/c/Users/tlewis2/AppData/Local/Tern/plugin-data/db/bin/1271baf00115/tern-db.exe' --tsp-stdio add")
+local WSL_BIN = "~/.local/share/tern-db/bin/tern-db"
+local SHARED = shell.path("wsl", "C:\\Users\\Thomas Lewis\\AppData\\Roaming\\tern-db\\connections.toml")
+eq("the shared connections file as WSL spells it", SHARED, "/mnt/c/Users/Thomas Lewis/AppData/Roaming/tern-db/connections.toml")
 eq(
-	"wsl raw tty wrapper (bash)",
-	shell.raw_tty(WSL_LINE, WSL_TARGET.family),
-	"stty raw -echo; '/mnt/c/Users/tlewis2/AppData/Local/Tern/plugin-data/db/bin/1271baf00115/tern-db.exe' --tsp-stdio add; s=$?; stty sane; [ \"$s\" = 0 ] || echo \"exit status $s\""
+	"the copy in WSL's home is typed with $HOME, no Windows path",
+	shell.line({ program = WSL_BIN, args = { "--config", { q = SHARED }, "open", { q = "Sales & Ops" } } }, WSL_TARGET),
+	"\"$HOME\"'/.local/share/tern-db/bin/tern-db' --config '/mnt/c/Users/Thomas Lewis/AppData/Roaming/tern-db/connections.toml' open 'Sales & Ops'"
 )
-eq("wsl raw tty wrapper (fish)", shell.raw_tty("'x' --tsp-stdio add", "fish"), "stty raw -echo; 'x' --tsp-stdio add; stty sane")
+eq("tern-db on WSL's PATH is typed bare", shell.line({ program = "tern-db", args = { "add" } }, WSL_TARGET), "'tern-db' add")
 eq(
-	"wsl line with a config path and a name",
-	shell.line({ program = EXE, args = { "--tsp-stdio", "--config", { q = "C:\\Users\\t\\c.toml" }, "open", { q = "Sales & Ops" } } }, WSL_TARGET),
-	"'/mnt/c/Users/tlewis2/AppData/Local/Tern/plugin-data/db/bin/1271baf00115/tern-db.exe' --tsp-stdio --config 'C:\\Users\\t\\c.toml' open 'Sales & Ops'"
+	"the same in fish",
+	shell.line({ program = WSL_BIN, args = { "add" } }, shell.target("windows", "fish", "wsl.exe", "/home/thomas")),
+	"\"$HOME\"'/.local/share/tern-db/bin/tern-db' add"
 )
 
 if failures > 0 then

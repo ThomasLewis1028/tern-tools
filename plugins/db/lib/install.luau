@@ -15,6 +15,13 @@
 -- API: `gh api` when gh is installed and logged in (5000 requests an hour), else anonymously, with a clear message
 -- for GitHub's rate limit.
 --
+-- WSL: on Windows, a tab whose shell is WSL cannot run tern-db.exe (a Windows program started from WSL gets pipes, not a
+-- console, and nothing it writes reaches Tern: DEC-011). There the Linux build runs inside WSL instead. `w` (made by
+-- window.luau) says how to reach it: { exe = "wsl.exe", distro = { "-d", NAME }?, name, mnt = Windows path -> /mnt path }.
+-- The Linux archive is downloaded and checked on the Windows side like the others, unpacked with tar.exe, then copied
+-- with `wsl.exe -e sh -c` into ~/.local/share/tern-db/bin/tern-db (ext4: a binary on /mnt/c is slow and may not execute).
+-- Lookup there: `tern-db` on WSL's PATH, then that copy. Every wsl.exe call is argv, never a command string.
+--
 -- Tests only: TERN_DB_GITHUB_API replaces https://api.github.com and TERN_DB_GITHUB_WEB replaces https://github.com
 -- (a local server then plays GitHub over plain http). Nothing else reads them.
 
@@ -36,6 +43,17 @@ local ARCHIVE_TIMEOUT_MS = 15 * 60 * 1000
 local RELEASES_PER_PAGE = 50
 
 local KV_KEY = "tern_db"
+local WSL_KV_KEY = "tern_db_wsl"
+-- Where the Linux build goes inside WSL, relative to $HOME.
+local WSL_BIN = ".local/share/tern-db/bin/tern-db"
+local WSL_TIMEOUT_MS = 30 * 1000
+
+-- The WSL the plugin currently works against (set by window.luau from Settings › Shell), or nil for native tern-db.
+-- Decides which copy "downloaded_version" and the update check speak of.
+local current_wsl = nil
+function install.use_wsl(w)
+	current_wsl = w
+end
 
 -- Set while a download runs, so a second command does not start another over the same files.
 local busy = false
@@ -133,8 +151,16 @@ local function downloaded(): any
 	return nil
 end
 
--- The version of the copy this plugin downloaded, nil when there is none (or its file is gone).
+-- The version of the copy this plugin downloaded, nil when there is none (or its file is gone). In WSL mode that is the
+-- copy inside WSL (its file cannot be looked at without starting WSL, so the record has to do).
 function install.downloaded_version(): string?
+	if current_wsl then
+		local ok, value = pcall(tern.kv.get, WSL_KV_KEY)
+		if ok and type(value) == "table" and type(value.version) == "string" then
+			return value.version
+		end
+		return nil
+	end
 	local copy = downloaded()
 	if copy and tern.fs.exists(copy.path) then
 		return copy.version
@@ -189,6 +215,63 @@ function install.resolve(cx, done)
 end
 
 ---------------------------------------------------------------------------------------------------------------------
+-- WSL
+---------------------------------------------------------------------------------------------------------------------
+
+-- `wsl.exe [-d NAME] -e …rest`.
+local function wsl_argv(w, rest: { string }): { string }
+	local argv = { w.exe }
+	for _, a in w.distro or {} do
+		table.insert(argv, a)
+	end
+	table.insert(argv, "-e")
+	for _, a in rest do
+		table.insert(argv, a)
+	end
+	return argv
+end
+
+-- `sh -c SCRIPT sh ARGS…` inside WSL: the script reads its arguments as "$@" and "$1", so nothing is spliced into it.
+local function wsl_sh(w, script: string, args: { string }?): { string }
+	local rest = { "sh", "-c", script, "sh" }
+	for _, a in args or {} do
+		table.insert(rest, a)
+	end
+	return wsl_argv(w, rest)
+end
+
+-- The argv that runs a WSL `found` (program "tern-db" or "~/<WSL_BIN>") with `args`: through wsl.exe, no shell of ours.
+function install.wsl_argv(w, found, args: { string }): { string }
+	local script = if found.program == "tern-db" then 'exec tern-db "$@"' else 'exec "$HOME/' .. WSL_BIN .. '" "$@"'
+	return wsl_sh(w, script, args)
+end
+
+-- The first tern-db inside WSL that runs `--version`: done({ program, source, version, wsl }, cx), or done(nil, cx).
+-- `program` is what a typed line starts with: "tern-db", or "~/.local/share/tern-db/bin/tern-db".
+function install.resolve_wsl(cx, w, done)
+	local tried = {
+		{ source = "path", program = "tern-db" },
+		{ source = "downloaded", program = "~/" .. WSL_BIN },
+	}
+	local function attempt(i: number, cx1)
+		if i > #tried then
+			done(nil, cx1)
+			return
+		end
+		local c = tried[i]
+		exec(cx1, install.wsl_argv(w, c, { "--version" }), { timeout_ms = WSL_TIMEOUT_MS }, function(result, cx2)
+			local version = if result and result.status == 0 then result.stdout:match("^tern%-db%s+(%S+)") else nil
+			if version then
+				done({ program = c.program, source = c.source, version = version, wsl = w }, cx2)
+			else
+				attempt(i + 1, cx2)
+			end
+		end)
+	end
+	attempt(1, cx)
+end
+
+---------------------------------------------------------------------------------------------------------------------
 -- The platform and the newest release
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -216,6 +299,32 @@ local function platform(cx, cb)
 			cb(nil, nil, os_name .. " on " .. (if machine == "" then "an unknown CPU" else machine), cx2)
 		end
 	end)
+end
+
+-- The same for the WSL distro: only x86-64 has a Linux build.
+local function wsl_platform(cx, w, cb)
+	exec(cx, wsl_argv(w, { "uname", "-m" }), { timeout_ms = WSL_TIMEOUT_MS }, function(result, cx2, why)
+		if not result then
+			cb(nil, nil, "WSL (wsl.exe would not start: " .. tostring(why) .. ")", cx2)
+			return
+		end
+		local machine = if result.status == 0 then result.stdout:gsub("%s+", "") else ""
+		if machine == "x86_64" or machine == "amd64" then
+			cb("x86_64-unknown-linux-musl", "tar.gz", nil, cx2)
+		elseif machine == "" then
+			cb(nil, nil, "WSL (wsl.exe said: " .. first_line(if result.stderr ~= "" then result.stderr else result.stdout) .. ")", cx2)
+		else
+			cb(nil, nil, "WSL on " .. machine, cx2)
+		end
+	end)
+end
+
+local function platform_for(cx, w, cb)
+	if w then
+		wsl_platform(cx, w, cb)
+	else
+		platform(cx, cb)
+	end
 end
 
 -- Why GitHub said no, for a toast: a rate limit says when it lifts.
@@ -492,8 +601,8 @@ end
 --   version       the version the binary has to report, when known in advance (the API's versioned assets)
 --   fallback      function(cx) run instead of failing when SHA256SUMS is not there (HTTP 404) or does not list the
 --                 unversioned name (a release from before they existed)
--- Downloads it for this machine: done({ program, source, version }, cx) when it is installed and runs.
-local function fetch_plan(cx, plan, ext: string, target: string, verb: string, done)
+-- Downloads it for this machine (or, with `w`, for WSL): done({ program, source, version }, cx) when it is installed and runs.
+local function fetch_plan(cx, w, plan, ext: string, target: string, verb: string, done)
 	local bin = join(tern.plugin.data, "bin")
 	local tmp = join(bin, ".download")
 	local archive_file = join(tmp, "archive." .. ext)
@@ -531,7 +640,7 @@ local function fetch_plan(cx, plan, ext: string, target: string, verb: string, d
 		end
 		-- A directory per archive: a running tab's binary is never overwritten, and a rebuilt release gets its own.
 		local target_dir = join(bin, expected:sub(1, 12))
-		local binary = join(target_dir, PLAIN)
+		local binary = join(target_dir, if w then "tern-db" else PLAIN)
 		curl(cx2, plan.archive_url, archive_file, ARCHIVE_TIMEOUT_MS, function(ok2, why2, cx3)
 			if not ok2 then
 				fail(cx3, tmp, "Could not download tern-db", why2)
@@ -558,7 +667,40 @@ local function fetch_plan(cx, plan, ext: string, target: string, verb: string, d
 					wipe(tmp)
 					if not tern.fs.exists(binary) then
 						wipe(target_dir)
-						fail(cx5, tmp, "The archive holds no " .. PLAIN, plan.archive_name)
+						fail(cx5, tmp, "The archive holds no " .. (if w then "tern-db" else PLAIN), plan.archive_name)
+						return
+					end
+					if w then
+						-- Into WSL's own home: a temporary name first and a rename over the real one, so a copy that is
+						-- running is replaced, not overwritten. Windows' copy of the Linux binary is not kept.
+						local dir = '"$HOME/' .. WSL_BIN:match("^(.*)/[^/]+$") .. '"'
+						local dest = '"$HOME/' .. WSL_BIN .. '"'
+						local script = string.format('mkdir -p %s && cp "$1" %s.new && chmod +x %s.new && mv -f %s.new %s', dir, dest, dest, dest, dest)
+						exec(cx5, wsl_sh(w, script, { w.mnt(binary) }), { timeout_ms = 60000 }, function(copied, cx6, why6)
+							wipe(target_dir)
+							if not copied or copied.status ~= 0 then
+								local reason = if copied then first_line(if copied.stderr ~= "" then copied.stderr else copied.stdout) else tostring(why6)
+								fail(cx6, tmp, "Could not copy tern-db into WSL", reason)
+								return
+							end
+							local found = { program = "~/" .. WSL_BIN, source = "downloaded", wsl = w }
+							exec(cx6, install.wsl_argv(w, found, { "--version" }), { timeout_ms = WSL_TIMEOUT_MS }, function(res, cx7, why7)
+								local version = if res and res.status == 0 then res.stdout:match("^tern%-db%s+(%S+)") else nil
+								if not version or (plan.version and version ~= plan.version) then
+									local reason = if res then first_line(if res.stderr ~= "" then res.stderr else res.stdout) else tostring(why7)
+									fail(cx7, tmp, "The downloaded tern-db does not run in WSL", reason)
+									return
+								end
+								found.version = version
+								tern.kv.set(WSL_KV_KEY, { version = version, target = target, distro = w.name or "" })
+								busy = false
+								if install.on_change then
+									install.on_change()
+								end
+								cx7:toast("success", "tern-db " .. version .. " " .. verb .. " in WSL", "~/" .. WSL_BIN)
+								done(found, cx7)
+							end)
+						end)
 						return
 					end
 					local function check(cx6)
@@ -626,7 +768,7 @@ local function release_plan(cx, release, target: string, ext: string)
 end
 
 -- The API way: the newest tern-db release's versioned assets. `have` is the installed version (an update), or nil.
-local function via_api(cx, target: string, ext: string, have: string?, verb: string, done)
+local function via_api(cx, w, target: string, ext: string, have: string?, verb: string, done)
 	latest_api(cx, function(release, err, cx2)
 		if not release then
 			busy = false
@@ -646,18 +788,18 @@ local function via_api(cx, target: string, ext: string, have: string?, verb: str
 			busy = false
 			return
 		end
-		fetch_plan(cx2, plan, ext, target, verb, done)
+		fetch_plan(cx2, w, plan, ext, target, verb, done)
 	end)
 end
 
--- Downloads the newest tern-db for this machine and installs it. done(found, cx) once it runs.
-function install.download(cx, done)
+-- Downloads the newest tern-db for this machine (or WSL, with `w`) and installs it. done(found, cx) once it runs.
+function install.download(cx, done, w)
 	if busy then
 		cx:toast("info", "tern-db is already downloading")
 		return
 	end
 	busy = true
-	platform(cx, function(target, ext, why, cx2)
+	platform_for(cx, w, function(target, ext, why, cx2)
 		if not target then
 			busy = false
 			cx2:toast("error", "No tern-db download for " .. why, "Build it with: cargo install --git https://github.com/" .. REPO .. " tern-db")
@@ -665,15 +807,29 @@ function install.download(cx, done)
 		end
 		-- No SHA256SUMS under /releases/latest means the Latest badge is on a plugin release: ask the API.
 		local plan = web_plan(target, ext, function(cx3)
-			via_api(cx3, target, ext, nil, "installed", done)
+			via_api(cx3, w, target, ext, nil, "installed", done)
 		end)
-		fetch_plan(cx2, plan, ext, target, "installed", done)
+		fetch_plan(cx2, w, plan, ext, target, "installed", done)
 	end)
 end
 
 -- For the daily update check (lib/updates.luau): cb(version|nil, cx) with the newest tern-db version from the redirect of
 -- /releases/latest, only when the copy in use is the downloaded one; nil otherwise and on any failure. Never the REST API.
+-- In WSL mode "the copy in use" is the one this plugin put into WSL (its record; WSL is not started for a daily check).
 function install.check_latest(cx, cb)
+	if current_wsl then
+		if not install.downloaded_version() then
+			cb(nil, cx)
+			return
+		end
+		latest_version(cx, function(version, _fallback, err, cx2)
+			if err then
+				tern.log.debug("tern-db update check failed", err)
+			end
+			cb(version, cx2)
+		end)
+		return
+	end
 	install.resolve(cx, function(found, cx2)
 		if not found or found.source ~= "downloaded" then
 			cb(nil, cx2)
@@ -692,8 +848,8 @@ end
 install.on_change = nil
 
 -- The picker shown when there is no tern-db: one row, "Download tern-db". done(found, cx) runs once it is installed.
-function install.offer(cx, done)
-	platform(cx, function(target, _ext, why, cx2)
+function install.offer(cx, done, w)
+	platform_for(cx, w, function(target, _ext, why, cx2)
 		if not target then
 			cx2:toast("error", "tern-db is not installed, and there is no download for " .. why, "Build it with: cargo install --git https://github.com/" .. REPO .. " tern-db")
 			return
@@ -701,44 +857,49 @@ function install.offer(cx, done)
 		cx2:pick({
 			items = {
 				{
-					label = "Download tern-db",
-					detail = "newest release, SHA-256 checked",
+					label = if w then "Download tern-db for WSL" else "Download tern-db",
+					detail = if w then "Linux build, installed inside WSL, SHA-256 checked" else "newest release, SHA-256 checked",
 					icon = "download",
 				},
 			},
-			placeholder = "tern-db is not installed",
+			placeholder = if w then "tern-db is not installed in WSL" else "tern-db is not installed",
 			icon = "database",
 			action = "download",
 		}):next(function(item, _err, cx3)
 			if item and cx3 then
-				install.download(cx3, done)
+				install.download(cx3, done, w)
 			end
 		end)
 	end)
 end
 
--- done(found, cx) with a tern-db that runs; offers the download when there is none.
-function install.ensure(cx, done)
-	install.resolve(cx, function(found, cx2)
+-- done(found, cx) with a tern-db that runs (inside WSL when `w` is given); offers the download when there is none.
+function install.ensure(cx, done, w)
+	local function found_or_offer(found, cx2)
 		if found then
 			done(found, cx2)
 		else
-			install.offer(cx2, done)
+			install.offer(cx2, done, w)
 		end
-	end)
+	end
+	if w then
+		install.resolve_wsl(cx, w, found_or_offer)
+	else
+		install.resolve(cx, found_or_offer)
+	end
 end
 
--- "Update tern-db": replaces the downloaded copy when a newer release exists. A tern-db from anywhere else is the
--- user's to update.
-function install.update(cx)
-	install.resolve(cx, function(found, cx2)
+-- "Update tern-db": replaces the downloaded copy (inside WSL when `w` is given) when a newer release exists. A tern-db
+-- from anywhere else is the user's to update.
+function install.update(cx, w)
+	local function with(found, cx2)
 		if not found then
-			install.offer(cx2, function() end)
+			install.offer(cx2, function() end, w)
 			return
 		end
 		if found.source ~= "downloaded" then
 			local from = ({
-				path = "on your PATH",
+				path = if w then "on WSL's PATH" else "on your PATH",
 				cargo = "in ~/.cargo/bin",
 				checkout = "built in the checkout's target/release",
 			})[found.source]
@@ -765,23 +926,28 @@ function install.update(cx)
 					return
 				end
 			end
-			platform(cx3, function(target, ext, why, cx4)
+			platform_for(cx3, w, function(target, ext, why, cx4)
 				if not target then
 					busy = false
 					cx4:toast("error", "No tern-db download for " .. why)
 					return
 				end
 				if fallback then
-					via_api(cx4, target, ext, found.version, verb, function() end)
+					via_api(cx4, w, target, ext, found.version, verb, function() end)
 					return
 				end
 				local plan = web_plan(target, ext, function(cx5)
-					via_api(cx5, target, ext, found.version, verb, function() end)
+					via_api(cx5, w, target, ext, found.version, verb, function() end)
 				end)
-				fetch_plan(cx4, plan, ext, target, verb, function() end)
+				fetch_plan(cx4, w, plan, ext, target, verb, function() end)
 			end)
 		end)
-	end)
+	end
+	if w then
+		install.resolve_wsl(cx, w, with)
+	else
+		install.resolve(cx, with)
+	end
 end
 
 return install

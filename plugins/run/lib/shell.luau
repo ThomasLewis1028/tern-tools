@@ -471,16 +471,6 @@ local function build(spec: any, target: { family: string, flavor: string }): str
 	return table.concat(steps, " && ")
 end
 
--- A Windows program started from WSL gets pipes, not a console, and the WSL pty in front of them would cook and echo its
--- input. `line` is wrapped so the pty is raw for as long as it runs and sane again afterwards; the status of a failing
--- program is shown (bash and the like; fish has no `$?`, so there it is just restored).
-function shell.raw_tty(line: string, family: string): string
-	if family == "fish" then
-		return "stty raw -echo; " .. line .. "; stty sane"
-	end
-	return 'stty raw -echo; ' .. line .. '; s=$?; stty sane; [ "$s" = 0 ] || echo "exit status $s"'
-end
-
 -- Characters that mean the same, unquoted, in bash, PowerShell 5 and 7 and cmd.exe.
 local EVERYWHERE = "^[%w_%-%./:]+$"
 

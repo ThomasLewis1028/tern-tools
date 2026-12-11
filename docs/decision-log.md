@@ -346,7 +346,7 @@ happened. The polyglot form is untested in cmd.exe (forward-slash program path) 
 ## DEC-010 - tern-db speaks TSP over pipes for WSL (`--tsp-stdio`)
 
 **Date:** 2026-12-11
-**Status:** Decided
+**Status:** Decided; the plugin's use of it is superseded by DEC-011 (the flag stays in tern-db)
 
 With Settings › Shell set to WSL, db 0.2.3 typed the right line into the right shell and `tern-db.exe` still refused:
 "tern-db add and connections draw through the Tern Surface Protocol: run them in a Tern pane." A Windows program started
@@ -371,10 +371,59 @@ tern-db older than 0.1.3 with "Update tern-db (WSL needs 0.1.3+)". Other targets
 **Rejected:**
 * **Swapping Settings › Shell for one tab** (set the setting to PowerShell, open the tab, set it back): it rewrites the
   user's `settings.json` twice, races other windows, and overrides a deliberate WSL choice.
-* **The Linux build inside WSL:** no SSPI, a separate configuration, and WSL's networking in front of VPN and SQL Server.
+* **The Linux build inside WSL:** no SSPI, a separate configuration, and WSL's networking in front of VPN and SQL Server. (Reversed by DEC-011 once this option was shown dead.)
 
 **Consequences:** The relay is untested on a real WSL: headless on Linux it was exercised with `cat | tern-db --tsp-stdio | cat`
 in a Tern pane (pipes on both sides of the program, the pty raw), where the form drew, took keys and re-laid itself out when
 the pane was split. What WSL's interop does to bytes, how Ctrl-C reaches a raw pty, and whether `wsl.exe` inserts its own
 console host that answers DA1 are for the laptop. A plugin cannot see tern-db's "run them in a Tern pane" message, so the
 README says what it means.
+
+## DEC-011 - In WSL tabs the Linux tern-db runs inside WSL
+
+**Date:** 2026-12-11
+**Status:** Decided
+
+DEC-010 made `tern-db.exe --tsp-stdio` speak TSP over pipes, and the db plugin typed `stty raw -echo; … --tsp-stdio …` for WSL
+panes. On Thomas's work laptop (a WSL tab) three probes showed that it cannot work, whatever tern-db does:
+
+| Probe, run from a WSL tab | Result |
+|---|---|
+| A Linux process prints the TSP `hello` APC | Tern answers with the OSC 877 reply: Tern speaks TSP fine in a WSL pane |
+| `powershell.exe` prints the same APC | nothing arrives |
+| `powershell.exe … \| cat` prints it | nothing arrives |
+
+No output of a Windows executable reaches Tern intact from WSL, piped or not (the interop layer and its console host
+interpret or drop the escape sequences). Nothing tern-db could do on the Windows side helps.
+
+**Decision (db 0.2.6, tern-db 0.1.4):** when a new tab's shell is WSL, the plugin runs the **Linux build of tern-db inside
+WSL** and types the plain posix line, with no `--tsp-stdio` and no `stty`. Details:
+
+* *Deciding.* Before any pane exists: Settings › Shell naming WSL (`wsl.exe`, a path to it, `bash.exe` in System32); with the
+  setting empty, the focused pane (as detected: program, `/mnt/c` or `\\wsl.localhost` directory). `-d NAME` /
+  `--distribution NAME` in the setting selects the distro. When the tab that results is not what was decided (setting empty,
+  focused pane WSL, default shell something else, or the reverse) the line is not typed and a toast says what to set.
+* *Installing.* The Linux musl archive is fetched by the existing code (curl, SHA256SUMS), unpacked with `tar.exe`, then copied
+  into WSL's ext4 home with `wsl.exe -e sh -c 'mkdir -p … && cp "$1" …tern-db.new && chmod +x … && mv -f …'` (argv, the
+  Windows path as `/mnt/c/…` in `$1`: no string splicing, and a running binary is replaced, not overwritten) at
+  `~/.local/share/tern-db/bin/tern-db`; the version comes from `wsl.exe -e … --version`. `tern-db` on WSL's PATH is looked up
+  first. A drvfs (`/mnt/c`) copy was rejected: slow, and execute bits depend on mount options.
+* *Running.* `list --json` and the updates go through `wsl.exe -e sh -c 'exec "$HOME/…/tern-db" "$@"' sh ARGS…`; the tab is a
+  typed line, `"$HOME"'/.local/share/tern-db/bin/tern-db' --config '/mnt/c/Users/…/tern-db/connections.toml' open 'NAME'`.
+* *One connections list.* `--config` is `%APPDATA%\tern-db\connections.toml` as WSL spells it, the file native Windows
+  tern-db uses (DEC-035 of tern-db); the folder is made when missing. Consoles, history and window state stay in WSL's XDG
+  folders: they are not shared with the Windows build.
+* *Keyring.* WSL usually has no Secret Service. zbus falls back to `/run/user/<uid>/bus`; when neither
+  `DBUS_SESSION_BUS_ADDRESS` nor that socket exists, tern-db 0.1.4 does not consult the keyring (no "keyring unavailable"
+  note), tells the password prompt so, and hides "Remember in keyring". A bus without a Secret Service still fails at use, as
+  before, with the note and a notice. `~/.pgpass` is unaffected.
+* *Auth.* SQL logins, PostgreSQL passwords and Entra (`az login` inside WSL) work. Windows (domain) sign-in is the Windows
+  build's SSPI and does not exist in the Linux one; PowerShell tabs keep using `tern-db.exe`.
+
+**Rejected:** keeping `--tsp-stdio` in the plugin (dead by the probes; the flag stays in tern-db, harmless, and the plugin no
+longer has `shell.raw_tty`); the Linux build as an extra step the user installs by hand (the plugin does it, as it does for
+Windows).
+
+**Consequences:** two copies of tern-db can be installed by one plugin (Windows and WSL), updated per mode, and the daily
+check speaks of the copy the current mode uses. What only a WSL laptop shows: `wsl.exe -e sh -c` argument quoting (Windows
+argv through `wsl.exe` to `sh`), the speed of the first `wsl.exe` start (timeouts are 30 s), and `tar.exe` on the archive.

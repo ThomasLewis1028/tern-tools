@@ -36,19 +36,34 @@ made) from Settings › General › Shell, the pane's program and its working di
 
 | Shell | How it is recognised | What is typed |
 |---|---|---|
-| **WSL** (`wsl.exe`, the distro's bash) | the setting or program is `wsl`/`wsl.exe`/`System32\bash.exe`, or the pane's directory is `\\wsl.localhost\…`, `\\wsl$\…`, `/mnt/c/…` or another POSIX path that is not a `/c/…` drive path | bash syntax; Windows paths become `/mnt/c/…`; `tern-db.exe` runs through WSL interop with `--tsp-stdio` (below) |
+| **WSL** (`wsl.exe`, the distro's bash) | the setting or program is `wsl`/`wsl.exe`/`System32\bash.exe`, or the pane's directory is `\\wsl.localhost\…`, `\\wsl$\…`, `/mnt/c/…` or another POSIX path that is not a `/c/…` drive path | bash syntax, typing the Linux tern-db inside WSL ([WSL](#wsl), below) |
 | **PowerShell 7 / Windows PowerShell 5.1** | program `pwsh`/`powershell` (with or without `.exe`, or a full path) | `& 'C:\…\tern-db.exe' add`, valid in both |
 | **Git Bash / MSYS2 / Cygwin** | program `bash`, `sh`, `git-bash`, `mintty`… with a `C:\…` or `/c/…` directory | bash syntax with `C:/…` paths |
 | **cmd.exe** | program `cmd` | `"C:\…\tern-db.exe" add` |
 
-**WSL and `--tsp-stdio`.** A Windows program started from WSL gets pipes, not a console, so `tern-db.exe` cannot find a
-terminal to speak the Tern Surface Protocol on ("run them in a Tern pane"). For a WSL pane the plugin therefore types
-`stty raw -echo; '/mnt/c/…/tern-db.exe' --tsp-stdio add; s=$?; stty sane; …`: `--tsp-stdio` (or `TERN_DB_TSP_STDIO=1`) makes
-tern-db speak TSP over plain stdin and stdout, `stty` keeps the WSL pty from cooking or echoing the bytes, and a failing
-exit status is printed. That needs **tern-db 0.1.3 or newer**: with an older one the plugin refuses ("Update tern-db (WSL
-needs 0.1.3+)"). If you still see "run them in a Tern pane" in a WSL tab, the installed `tern-db.exe` is older than 0.1.3 or
-the line was not the one above (use Show shell detection). Windows authentication keeps working, because it is the Windows
-build that runs.
+## WSL
+
+A tab whose shell is WSL runs the **Linux build of tern-db inside WSL**, not `tern-db.exe`: a Windows program started from WSL
+through interop gets pipes instead of a console, and nothing it writes reaches Tern ([DEC-011](../../docs/decision-log.md)).
+The plugin decides this before the tab exists: from Settings › General › Shell when it names WSL (`wsl.exe`,
+`wsl.exe -d Ubuntu`, `System32\bash.exe`), else, with the setting empty, from the pane that has focus. A distro named with
+`-d` or `--distribution` is the one used, otherwise WSL's default.
+
+- **Where it lives.** `tern-db` on WSL's PATH wins; otherwise the plugin's own copy, `~/.local/share/tern-db/bin/tern-db`
+  inside WSL (ext4, not `/mnt/c`). Open database… offers "Download tern-db for WSL" when there is neither. The download is the
+  Linux musl build, checked against SHA256SUMS on the Windows side like every other, unpacked with `tar.exe`, then copied in
+  with `wsl.exe -e sh -c`. Only x86-64 WSL has a build.
+- **Update tern-db** compares `wsl.exe -e … --version` with the newest release and replaces the copy in place (a running one
+  keeps running). A tern-db you put on WSL's PATH is yours to update.
+- **One connections list.** WSL's tern-db is given `--config /mnt/c/Users/<you>/AppData/Roaming/tern-db/connections.toml`,
+  the file a native Windows tern-db uses (`%APPDATA%\tern-db\connections.toml`), so both see the same connections. Consoles,
+  history and window state stay in WSL's own XDG folders (`~/.local/share/tern-db`).
+- **Sign-in from WSL.** SQL logins, PostgreSQL passwords and Entra (`az login` inside WSL) work. **Windows (domain) sign-in does
+  not yet**: that is the Windows build's SSPI. A PowerShell or cmd tab still runs `tern-db.exe` natively and can use it.
+- **Passwords.** WSL usually has no Secret Service, so there is no keyring: the password prompt says so and leaves out
+  "Remember in keyring" (tern-db 0.1.4 and newer; older ones show the switch and fail when it is used). `~/.pgpass` inside WSL
+  works as usual; the password is otherwise asked for at each connect.
+- **Show shell detection** also says where tern-db runs in WSL, and its version.
 
 When Tern reports nothing it can be recognised by, the plugin writes a line every Windows shell reads (an unquoted
 `C:/…/tern-db.exe add`) if the path has nothing to quote, otherwise Windows PowerShell syntax, and says so with a toast. In
@@ -123,12 +138,11 @@ and a palette command named for the version.
 ## Connections
 
 `tern-db` keeps its connections, ssh tunnels and passwords itself, in `~/.config/tern-db/connections.toml`; see its
-[README](../../tern-db/README.md). On Windows the plugin writes the tab's command line for PowerShell, which is the shell
-Tern starts there.
+[README](../../tern-db/README.md). On Windows the plugin writes the tab's command line for the shell the pane runs; in WSL see [WSL](#wsl).
 
 ## For tests
 
-`TERN_DB_TEST_WSL=1` makes every posix pane count as WSL, so the stdio mode can be exercised on Linux.
+`TERN_DB_TEST_WSL=/path/to/fake-wsl.exe` makes every pane count as WSL on any OS and runs that script where `wsl.exe` would run (it gets `[-d NAME] -e COMMAND ARGS…` and should run the command locally).
 
 `TERN_DB_GITHUB_API` (replaces `https://api.github.com`) and `TERN_DB_GITHUB_WEB` (replaces `https://github.com`), set in
 Tern's environment, let a local stand-in server play GitHub over plain http. Either one also skips `gh`. For the update checks: `TERN_TOOLS_REPO_URL` (replaces the repository URL for `git ls-remote`) and
