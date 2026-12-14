@@ -220,6 +220,49 @@ local function sibling_binary(root: string, csharp: boolean): string?
 	return nil
 end
 
+-- Where a Godot lives that the app's PATH cannot see. Tern launched from the
+-- Dock or Finder inherits launchd's PATH (/usr/bin:/bin:/usr/sbin:/sbin), so a
+-- wrapper in ~/.local/bin or Homebrew, or an installed Godot.app, is never on it.
+-- The result is absolute: the pane's PATH may lack the directory too, and the
+-- run line single-quotes `program`, so neither `~` nor a bare name would work.
+-- Only reached when the PATH and the sibling downloads found nothing.
+local function known_binary(csharp: boolean): string?
+	local home = util.home()
+	local dirs: { string } = {}
+	if home and home ~= "" then
+		table.insert(dirs, util.join(home, ".local/bin"))
+		table.insert(dirs, util.join(home, "bin"))
+	end
+	for _, dir in { "/opt/homebrew/bin", "/usr/local/bin", "/snap/bin" } do
+		table.insert(dirs, dir)
+	end
+	for _, name in { "godot4", "godot", "godot-mono" } do
+		for _, dir in dirs do
+			local candidate = util.join(dir, name)
+			if exists(candidate) then
+				return candidate
+			end
+		end
+	end
+
+	-- The binary inside a bundle by its real path; only a symlink to it loses
+	-- Godot its assemblies. A C# project wants the Mono build.
+	local apps = { "/Applications" }
+	if home and home ~= "" then
+		table.insert(apps, util.join(home, "Applications"))
+	end
+	local bundles = if csharp then { "Godot_mono.app", "Godot.app" } else { "Godot.app", "Godot_mono.app" }
+	for _, bundle in bundles do
+		for _, dir in apps do
+			local candidate = util.join(dir, bundle .. "/Contents/MacOS/Godot")
+			if exists(candidate) then
+				return candidate
+			end
+		end
+	end
+	return nil
+end
+
 -- `dotnet build <target>` for the project's solution (or its only csproj).
 local function dotnet_build(names: { string }): string
 	local slns = with_suffix(names, { ".sln", ".slnx" })
@@ -240,7 +283,7 @@ local function godot(root: string, names: { string }, out: { Suggestion }, used:
 		return
 	end
 	local csharp = #with_suffix(names, { ".csproj", ".sln", ".slnx" }) > 0
-	local program = path_binary() or sibling_binary(root, csharp)
+	local program = path_binary() or sibling_binary(root, csharp) or known_binary(csharp)
 	local missing = program == nil
 	local player = new(pick_unique(used, "Player"), program or "godot", "--path .", "godot")
 	player.missing = missing

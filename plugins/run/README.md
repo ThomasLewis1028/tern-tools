@@ -42,6 +42,14 @@ levels down (`dotnet run --project`), `cargo run` and each `src/bin`, Gradle
 `run`/`bootRun`, Maven `exec:java`/`spring-boot:run`. Nothing is written until
 you Add one in the editor.
 
+`PATH` there is Tern's own, not your shell's: Tern started from the macOS Dock or
+Finder has launchd's `/usr/bin:/bin:/usr/sbin:/sbin`. When neither lookup finds
+Godot, the plugin tries `~/.local/bin`, `~/bin`, `/opt/homebrew/bin`,
+`/usr/local/bin` and `/snap/bin` for the same names, then `Godot_mono.app` and
+`Godot.app` in `/Applications` and `~/Applications` (the mono bundle first for
+a C# project), and suggests what it finds by its absolute path. Only when all of
+that fails is the suggestion marked "godot not found". See DEC-012.
+
 `<root>/.tern/run.json`:
 
 ```json

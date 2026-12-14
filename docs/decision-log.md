@@ -427,3 +427,30 @@ Windows).
 **Consequences:** two copies of tern-db can be installed by one plugin (Windows and WSL), updated per mode, and the daily
 check speaks of the copy the current mode uses. What only a WSL laptop shows: `wsl.exe -e sh -c` argument quoting (Windows
 argv through `wsl.exe` to `sh`), the speed of the first `wsl.exe` start (timeouts are 30 s), and `tar.exe` on the archive.
+
+## DEC-012 - run: find Godot outside Tern's PATH by fixed locations, by absolute path
+
+**Date:** 2026-12-14
+**Status:** Decided
+
+**Decision (run 0.1.4):** when the Godot detector finds nothing on Tern's `PATH` and no
+`../godot/Godot_v*_linux.x86_64` beside the project, it probes fixed places: `~/.local/bin`, `~/bin`,
+`/opt/homebrew/bin`, `/usr/local/bin` and `/snap/bin` for `godot4`, `godot` and `godot-mono`, then
+`Godot_mono.app` / `Godot.app` in `/Applications` and `~/Applications` (mono first for a C# project). A hit is
+suggested by its absolute path. The two older lookups run first and return exactly what they did.
+
+**Why:** Tern launched from the macOS Dock or Finder inherits launchd's `PATH`
+(`/usr/bin:/bin:/usr/sbin:/sbin`), so `tern.getenv("PATH")` never holds the `~/.local/bin` the user's shell has,
+and the sibling lookup only knows Linux downloads. On the MacBook every Godot project said "godot not found" while
+Rider, which loads the login shell's environment, ran it. The suggestion's program is absolute because the run pane's
+shell may not have the directory either, and `program` is single-quoted, so neither a bare name nor `~` is safe.
+
+**Alternatives considered:** Asking the login shell for its `PATH` (`$SHELL -lc 'echo $PATH'`) - rejected;
+`detect.luau` is synchronous and spawns nothing, it runs when a picker opens, and a login shell is slow and can print.
+Telling the user to start Tern from a terminal or `launchctl setenv PATH` - rejected; a fix outside the plugin that is
+lost at logout or needs `sudo` and a reboot to persist. Probing before the app `PATH` - rejected; it would change what
+Linux, where `PATH` already works, suggests.
+
+**Consequences:** A saved configuration made from a fallback hit holds a machine-specific absolute path, which is
+fine because `.tern/run.json` is per-user and ignored. A Godot installed anywhere else still needs a saved
+configuration. Windows is unchanged.
