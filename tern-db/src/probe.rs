@@ -132,8 +132,7 @@ fn mssql_report(
 	)?;
 	let row = first.first().cloned().unwrap_or_default();
 	let cell = |i: usize| row.get(i).cloned().unwrap_or_default();
-	let dbs =
-		rows(driver, "SELECT name FROM sys.databases WHERE HAS_DBACCESS(name) = 1 AND database_id > 4 ORDER BY name")?;
+	let dbs = rows(driver, &driver::mssql::databases_sql(false, false))?;
 	let report = Report {
 		version: cell(0),
 		user: cell(1),

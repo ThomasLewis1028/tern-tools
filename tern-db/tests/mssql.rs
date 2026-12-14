@@ -171,6 +171,17 @@ fn worker_run(c: Connection, sql: &str, database: &str) -> Vec<Event> {
 	out
 }
 
+/// The connection test lists the user databases the login can enter (DEC-043); on-prem the statement is unchanged.
+#[test]
+#[ignore = "needs a SQL Server: see the module docs"]
+fn the_connection_test_lists_the_user_databases() {
+	let _fixture = rw();
+	let (report, _) =
+		tern_db::probe::test(&conn(true), Some(&env("TERN_DB_MSSQL_PASSWORD")), &mut |_| {}).expect("the test");
+	assert!(report.databases.contains(&"TdbTest".to_owned()), "{:?}", report.databases);
+	assert!(!report.databases.contains(&"master".to_owned()), "{:?}", report.databases);
+}
+
 #[test]
 #[ignore = "needs a SQL Server: see the module docs"]
 fn sql_auth_connects_and_the_catalog_has_a_databases_level() {

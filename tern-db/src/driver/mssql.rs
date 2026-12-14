@@ -780,6 +780,24 @@ impl MssqlDriver {
 	}
 }
 
+/// The statement that lists the databases a login can use, in the connection's database (`master` for the whole
+/// server). `include_system` adds `master`, `tempdb`, `model` and `msdb`; `require_online` keeps only `state = 0`.
+///
+/// On Azure SQL Database (`EngineEdition` 5) `HAS_DBACCESS` answers NULL, neither 1 nor 0, for every other database
+/// when asked from `master`, so a plain `= 1` hides them all. There NULL means unknown and the row stays: a login that
+/// cannot enter one gets the login error when it is expanded. A serverless database that is paused need not report
+/// `state = 0`, so the state is not required there either; expanding it resumes it.
+pub(crate) fn databases_sql(include_system: bool, require_online: bool) -> String {
+	let azure = "CAST(SERVERPROPERTY('EngineEdition') AS int) = 5";
+	let online = if require_online { format!("(state = 0 OR {azure}) AND ") } else { String::new() };
+	let sys = u8::from(include_system);
+	format!(
+		"SELECT CAST(name AS nvarchar(128)) FROM sys.databases \
+		 WHERE {online}(HAS_DBACCESS(name) = 1 OR (HAS_DBACCESS(name) IS NULL AND {azure})) \
+		 AND ({sys} = 1 OR database_id > 4) ORDER BY name"
+	)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -801,5 +819,22 @@ mod tests {
 		assert_eq!(command_tag("DROP VIEW v", 0, false), "DROP VIEW");
 		assert_eq!(command_tag("waitfor delay '00:00:01'", 0, false), "WAITFOR");
 		assert_eq!(command_tag("  ", 0, false), "EMPTY");
+	}
+
+	#[test]
+	fn the_database_list_keeps_unknown_access_and_state_only_on_azure_sql_database() {
+		let sql = databases_sql(false, true);
+		// On-prem: a database must be online and the login must be known to enter it.
+		assert!(sql.contains("(state = 0 OR CAST(SERVERPROPERTY('EngineEdition') AS int) = 5) AND"), "{sql}");
+		assert!(
+			sql.contains(
+				"(HAS_DBACCESS(name) = 1 OR (HAS_DBACCESS(name) IS NULL AND CAST(SERVERPROPERTY('EngineEdition') AS int) = 5))"
+			),
+			"{sql}"
+		);
+		assert!(sql.contains("(0 = 1 OR database_id > 4)"), "{sql}");
+		// The connection test never asked for the state.
+		assert!(!databases_sql(false, false).contains("state = 0"));
+		assert!(databases_sql(true, true).contains("(1 = 1 OR database_id > 4)"));
 	}
 }

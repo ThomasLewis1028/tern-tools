@@ -1080,3 +1080,43 @@ databases' sessions are reopened by the next statement in them; a session of ano
 dropped alone. The editing thread's `Describe` now carries the database, and the table cache is keyed by database and OID
 (an OID such as the first user table's is the same number in many databases); SQL Server's `Describe` also moves its one
 session to the database first, which it did not before.
+
+## DEC-043 - Azure SQL Database lists its databases from `master`, and the keyring asks the bus daemon
+
+**Date:** 2026-12-14
+**Status:** Decided
+
+Two bugs from a work machine (Azure SQL Database from a WSL pane).
+
+**1. The database list.** The catalog listed `sys.databases WHERE state = 0 AND HAS_DBACCESS(name) = 1 AND …`; the connection
+test listed `WHERE HAS_DBACCESS(name) = 1 AND database_id > 4`. On Azure SQL Database, asked from `master`, `HAS_DBACCESS` of
+any other database is **NULL**, not 1 or 0, so every user database was filtered out and `master` went with the system
+databases: a server admin connected to `master` saw no databases, and Test connection said the same. Both statements now come
+from one function, `mssql::databases_sql`. On `SERVERPROPERTY('EngineEdition') = 5` a NULL access keeps the row, and the
+catalog's `state = 0` is not required (a paused serverless database need not report it; expanding one resumes it). Elsewhere
+the statements mean what they did. The comment that said Azure "shows only the one it is connected to" was wrong for `master`
+and is replaced; the README says the whole list comes from a connection to `master`, and a connection to a user database sees
+only itself and `master`.
+
+**Why keep the row:** NULL is "unknown", not "no". A login that cannot enter the database gets the login error when it is
+expanded (the existing path), which says more than a missing row.
+
+**Alternatives considered:**
+- *Ask `HAS_DBACCESS` per database from inside it:* rejected, it needs a login to each database just to build the list.
+- *Test `EngineEdition` in Rust and keep two statements:* rejected; one statement that decides on the server needs no extra
+  round trip, and the property is a constant per query.
+- *Verify `state` on a paused database before dropping the filter:* the throwaway SQL Server container cannot show it (it is
+  EngineEdition 3). Dropping the requirement on Azure only costs showing a database that is in a state nobody can enter,
+  which fails with its login error when expanded.
+
+**2. The keyring.** `keyring_unavailable()` only checked that a D-Bus session bus exists. WSLg always provides one, with
+nothing serving `org.freedesktop.secrets`, so the prompt offered "Remember in keyring", the store failed, the only trace was a
+notice, and the next connect asked again. It now also asks **the bus daemon** (not the Secret Service, so no unlock prompt)
+`NameHasOwner` and `ListActivatableNames` for `org.freedesktop.secrets`, through `zbus`, which `keyring`'s Secret Service store
+already depends on (the same lock entry and features; no second D-Bus stack, no `dbus-send`). Owned or activatable: the
+keyring may work. Neither, or a bus that does not connect or answer within five seconds: unavailable, "there is no Secret
+Service on the D-Bus session bus". The answer is cached as before. A store that fails anyway also puts its reason in the
+connection's sidebar card until it disconnects, not only in the notice.
+
+**Not done:** the handoff suggested a plugin setting to prefer the Windows `tern-db.exe` under WSL. The repository decision log's DEC-011 (WSL tabs) records that no
+Windows program's output reaches Tern from a WSL pane, so the Linux binary stays.

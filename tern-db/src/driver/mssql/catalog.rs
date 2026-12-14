@@ -29,19 +29,14 @@ fn flag(v: &Value) -> bool {
 /// indexes, and the login's default schema.
 pub async fn load(client: &mut Tds, database: &str, include_system: bool) -> Result<Catalog, DbError> {
 	let sys = u8::from(include_system);
-	// The user databases (and the system ones on request) the login can enter. Azure SQL Database shows only the one
-	// it is connected to here.
-	let databases = all_rows(
-		client,
-		&format!(
-			"SELECT CAST(name AS nvarchar(128)) FROM sys.databases \
-			 WHERE state = 0 AND HAS_DBACCESS(name) = 1 AND ({sys} = 1 OR database_id > 4) ORDER BY name"
-		),
-	)
-	.await?
-	.iter()
-	.map(|r| text(&r[0]))
-	.collect::<Vec<_>>();
+	// The user databases (and the system ones on request) the login can enter. Azure SQL Database answers NULL for
+	// the access of every database but the current one, so there the whole list comes from a connection to `master`
+	// (see `databases_sql`); from a user database it holds that database and `master`.
+	let databases = all_rows(client, &super::databases_sql(include_system, true))
+		.await?
+		.iter()
+		.map(|r| text(&r[0]))
+		.collect::<Vec<_>>();
 	let mut schemas: Vec<Schema> = all_rows(
 		client,
 		&format!(

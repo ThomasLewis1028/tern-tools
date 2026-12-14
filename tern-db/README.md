@@ -259,7 +259,15 @@ through `sh -c` (`cmd /S /C` on Windows).
 The sidebar and the consoles work as described under "Databases, schemas and names" above (system databases and schemas
 behind the "System" toggle); here one session serves every database. A console strip shows `console › Lego`. `USE` is
 allowed and tracked; on Azure SQL Database, which cannot switch database, tern-db logs in again to the
-other one. Names are written with brackets only when needed (`[Order Details]`, `[Select]`); opening a table from the
+other one.
+
+**On Azure SQL Database the full database list comes from a connection to `master`** (`database = ""`, the login's default
+database, is `master` for a server admin). `master` lists the logical server's databases; a connection to a user database
+sees only that database and `master`, because Azure's `sys.databases` shows no more there. Azure also answers `HAS_DBACCESS`
+with NULL for every other database, so tern-db keeps a database whose access is unknown instead of hiding it, and does not
+require a paused serverless database to report `state = 0`. A login that cannot enter one gets its login error when the
+database is expanded, and expanding a paused one resumes it (the first login can take about a minute). **Test connection**
+lists the same databases (DEC-043). Names are written with brackets only when needed (`[Order Details]`, `[Select]`); opening a table from the
 sidebar runs `SELECT TOP 500 * FROM [db].[schema].[table]`. Statements are split on `;` and on **`GO` lines** (`GO` alone
 on its line, optionally `GO 5`, outside strings, comments and brackets). Ctrl+Enter runs the statement under the caret
 (or the batch it is in), a selection runs as one batch per `GO`, Run all runs batch by batch.
