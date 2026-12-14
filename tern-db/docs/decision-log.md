@@ -1223,3 +1223,29 @@ the detection. `default_token_command()` is gone (the form's hint says what the 
 Entra Integrated (Azure CLI)"; the TOML value stays `entra`.
 
 **Not proven here:** the real WAM token from the Windows `az` through interop; that needs Thomas's laptop.
+
+## DEC-049 - Remembered passwords under WSL: Windows Credential Manager through the Windows tern-db.exe
+
+**Date:** 2026-12-14
+**Status:** Decided
+
+WSL has no Secret Service and `~/.pgpass` is PostgreSQL's, so a SQL Server password could not be remembered there. The Linux
+tern-db now asks the Windows `tern-db.exe` to keep it: `tern-db secret get|set|delete --user KEY` (service `tern-db`, the same key
+as the normal path, so entries are shared with a native Windows tern-db; both read the same `connections.toml` through `/mnt/c`).
+`set` reads `{"password":"…"}` from stdin, never argv; `get` prints `{"password":"…"}` on one line (JSON survives CRLF and trailing
+spaces); exit codes 0 ok, 3 no entry, 1 error (reason on stderr), 2 a command line the program does not know, which a tern-db
+before 0.1.9 gives for `secret` and is told as "update tern-db.exe". The command is on every platform (testable on Linux), does no
+TSP or terminal setup and never logs the secret. Interop carries plain text; only the Surface Protocol cannot cross it.
+
+`secrets.rs` picks one store: the Secret Service when the bus has one, else (WSL only, `wsl::detect`, which `entra.rs` shares) the
+Windows helper, else none, and the reason names each store tried. Read and remember use the same store; a password the server
+refuses is deleted from the store that returned it. The helper is `TERN_DB_WINDOWS_HELPER` (a `/mnt/c` path, set by the plugin), else
+`tern-db.exe` on PATH; it runs from `/mnt/c` with a 10 s limit, is only located (never run) to decide whether to offer "Remember
+password", is first run on the first get or set, and one that proves unusable (too old, silent, cannot start) is cached as
+unavailable for the process. The switch reads "Remember password" and its hint names the store.
+
+**Rejected:** gnome-keyring inside WSL (it must be installed, started and unlocked after every WSL restart); a plaintext password
+file (never); a PowerShell `CredRead` script (a slow start for each call, and P/Invoke source in a string).
+
+**Not proven here:** a real Credential Manager round trip from WSL; it needs Thomas's laptop. The tests use a stub helper script
+and an in-memory store.

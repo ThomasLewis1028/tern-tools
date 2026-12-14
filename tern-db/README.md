@@ -111,7 +111,7 @@ row says "via container network". `container` needs no host (an explicit `host` 
 and its value must look like a container name (letters, digits, `_`, `.`, `-`).
 
 **Test connection** (`alt+t`) does what a real connect does: looks up the container, opens the tunnel, logs in
-(pgpass, then the keyring, then a password field with "Remember in keyring"), and shows `select version()`,
+(pgpass, then the password store, then a password field with "Remember password"), and shows `select version()`,
 `current_user`, the database and the list of databases. Save stays possible after a failed test; the card and the
 legend say it failed.
 
@@ -238,15 +238,28 @@ In this order, first hit wins:
 1. `~/.pgpass` (or `$PGPASSFILE`), the file `psql` reads. A line matches on the **configured** host, port, database
    and user - the `host` in `connections.toml`, not the `127.0.0.1:<port>` of a tunnel. `*` matches anything. A file
    readable by group or others is ignored, as libpq does.
-2. The Secret Service keyring (GNOME Keyring, KWallet), entry `tern-db` / `user@host:port/database`.
-3. A prompt in the pane. The field is a Tern `secret` input: dots, never the text. Tick "Remember in keyring" to
-   store it once it works. A refused password is asked for again. With no keyring the keyring is not consulted, the prompt
-   says so and the switch is not shown. On Linux that is a distro with no D-Bus session bus, and one with a session bus that
-   has no Secret Service (WSLg always has the bus): tern-db asks the bus daemon whether `org.freedesktop.secrets` has an owner
-   or can be started (never the Secret Service itself, so there is no unlock prompt). To get one in WSL:
-   `sudo apt install gnome-keyring`; its first use asks you to create the keyring, and it must be unlocked again after each
-   WSL restart. When a password you asked to remember cannot be stored anyway, the connection still opens, and its card in
-   the sidebar says why.
+2. The password store, entry `tern-db` / `user@host:port/database`. Which store, first that works (DEC-049):
+   1. the **Secret Service** (GNOME Keyring, KWallet), Keychain on macOS, Windows Credential Manager on Windows;
+   2. **under WSL, Windows Credential Manager through the Windows `tern-db.exe`** (below);
+   3. none: the prompt says so and the switch is not shown. On Linux that is a distro with no D-Bus session bus, or one whose
+      bus has no Secret Service (WSLg always has the bus): tern-db asks the bus daemon whether `org.freedesktop.secrets` has an
+      owner or can be started (never the Secret Service itself, so there is no unlock prompt). The reason names every store
+      that was tried.
+3. A prompt in the pane. The field is a Tern `secret` input: dots, never the text. Tick "Remember password" to store it once
+   it works; the hint says where ("Stored in the Secret Service" or "Stored in Windows Credential Manager"). A refused
+   password is asked for again, and **the stored one it came from is deleted** (it is stale). When a password you asked to
+   remember cannot be stored anyway, the connection still opens, and its card in the sidebar says why.
+
+**WSL.** WSL has no Secret Service, and PostgreSQL's `~/.pgpass` does not help SQL Server. The Linux tern-db there therefore
+asks the **Windows** `tern-db.exe` to keep the password: `tern-db.exe secret get|set|delete --user KEY`, run through WSL
+interop from `/mnt/c` with a 10 s limit. `set` reads `{"password":"…"}` from stdin (never argv); `get` prints one JSON line;
+exit code 0 is ok, 3 no entry, 2 a tern-db older than 0.1.9 (reported as "update tern-db.exe"), anything else an error with the
+reason on stderr. The entry is the same service and key a native Windows tern-db uses, and both read the same
+`connections.toml` through `/mnt/c`, so the key matches and the passwords are shared. The helper is found through
+`TERN_DB_WINDOWS_HELPER` (a `/mnt/c/…` path, which the Tern db plugin sets), else `tern-db.exe` on PATH. It is looked for when
+a password is first needed, never run at start-up, and a helper that turns out unusable (too old, silent) is not asked again in
+that session. Only plain text crosses interop; the Surface Protocol still does not (DEC-011), which is why the window itself
+runs the Linux build. A real Credential Manager round trip needs a Windows machine; the tests use a stub helper.
 
 The password is never written to a file or a log. The prompt sends it over the pane's own TSP link once;
 `TERN_TSP_RECORD` records that link, so do not record a session that prompts.
@@ -394,7 +407,7 @@ tern plugin link plugins/db             # "Open database…" in the palette
 - **Files.** `connections.toml` is in `%APPDATA%\tern-db`; history, layout, the window state and consoles are in
   `%LOCALAPPDATA%\tern-db`. `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_DATA_HOME` still win when set (the tests use them).
   Files are not given restricted modes: the user profile's ACL is what keeps other users out.
-- **Passwords** are stored in Windows Credential Manager (the `keyring` crate), service `tern-db`. For PostgreSQL the
+- **Passwords** are stored in Windows Credential Manager (the `keyring` crate), service `tern-db`; the WSL build of tern-db keeps its passwords there too, through this exe's `secret` command. For PostgreSQL the
   password file is `%APPDATA%\postgresql\pgpass.conf` or `%PGPASSFILE%`.
 - **ssh tunnels** run `ssh.exe` (Windows' OpenSSH; set `TERN_DB_SSH` for another). The tunnel is in a job object that
   kills it when tern-db ends, however it ends. "Look for PostgreSQL on this machine" needs a POSIX shell and is not
@@ -729,7 +742,9 @@ harness delivers Ctrl chords with the `meta` modifier; tern-db accepts either.
 | Path | What |
 | --- | --- |
 | `src/config.rs` | `connections.toml`: parsing and validation |
-| `src/secrets.rs` | `~/.pgpass` matching, keyring |
+| `src/secrets.rs` | `~/.pgpass` matching, choosing the password store |
+| `src/keystore.rs` | the password stores (Secret Service / Keychain / Credential Manager, and the Windows helper for WSL) and `tern-db secret` |
+| `src/wsl.rs` | WSL detection and the Windows `tern-db.exe` |
 | `src/tunnel.rs` | the ssh tunnel |
 | `src/driver/` | the `Driver` seam, the PostgreSQL driver and the SQL Server one (`mssql/`: login, catalog, messages, row editing, types) |
 | `src/dialect.rs`, `src/discover_mssql.rs` | quoting, reserved words and per-engine rules; Azure SQL and SQL Browser discovery |

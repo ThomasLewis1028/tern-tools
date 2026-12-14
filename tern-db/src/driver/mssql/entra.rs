@@ -14,7 +14,7 @@
 //! belongs to is read from its own claims, locally.
 
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -69,29 +69,14 @@ pub struct Tools {
 }
 
 impl Tools {
-	/// This machine. `TERN_DB_WSL=1|0` overrides the WSL detection (for tests and odd setups).
+	/// This machine (see [`crate::wsl::detect`] for the WSL test).
 	pub fn detect() -> Self {
-		let interop = Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
-			|| Path::new("/proc/sys/fs/binfmt_misc/WSLInterop-late").exists();
 		Tools {
-			wsl: is_wsl(
-				std::env::var("TERN_DB_WSL").ok().as_deref(),
-				std::env::var("WSL_DISTRO_NAME").ok().as_deref(),
-				interop,
-			),
+			wsl: crate::wsl::detect(),
 			cmd_exe: "cmd.exe".into(),
 			az: if cfg!(windows) { "az.cmd" } else { "az" }.into(),
 			windows_cwd: Some(PathBuf::from("/mnt/c")).filter(|p| p.is_dir()),
 		}
-	}
-}
-
-/// WSL: the override says so, else the distribution variable or the interop registration does.
-pub fn is_wsl(over: Option<&str>, distro: Option<&str>, interop: bool) -> bool {
-	match over.map(str::trim) {
-		Some("1" | "true" | "yes") => true,
-		Some("0" | "false" | "no") => false,
-		_ => cfg!(target_os = "linux") && (distro.is_some_and(|d| !d.is_empty()) || interop),
 	}
 }
 
@@ -382,18 +367,6 @@ mod tests {
 		let none = claims(&jwt(r#"{"appid":"123"}"#)).unwrap();
 		assert_eq!((account(&none), expiry(&none)), (None, None));
 		assert!(claims("not-a-jwt").is_none() && claims("a.b.c").is_none());
-	}
-
-	#[test]
-	fn wsl_is_the_override_or_the_distribution_or_the_interop_registration() {
-		assert!(is_wsl(Some("1"), None, false));
-		assert!(!is_wsl(Some("0"), Some("Ubuntu"), true));
-		if cfg!(target_os = "linux") {
-			assert!(is_wsl(None, Some("Ubuntu"), false));
-			assert!(is_wsl(None, None, true));
-			assert!(!is_wsl(None, Some(""), false));
-			assert!(!is_wsl(None, None, false));
-		}
 	}
 
 	#[test]

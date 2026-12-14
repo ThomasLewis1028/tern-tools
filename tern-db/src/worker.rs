@@ -257,11 +257,14 @@ impl Worker {
 					if remember && let Some((pw, _)) = &password {
 						match secrets::keyring_set(&self.conn, pw) {
 							Ok(()) => {
-								self.send(Event::Notice("password stored in the keyring".to_owned()));
+								self.send(Event::Notice(format!("password stored in {}", secrets::store_name())));
 							}
 							Err(e) => {
-								self.send(Event::Notice(format!("could not store the password in the keyring: {e}")));
-								self.send(Event::KeyringFailed(e.to_string()));
+								self.send(Event::Notice(format!(
+									"could not store the password in {}: {e}",
+									secrets::store_name()
+								)));
+								self.send(Event::KeyringFailed(e));
 							}
 						}
 					}
@@ -275,6 +278,10 @@ impl Worker {
 				}
 				Err(e) if e.is_auth() && secrets::needs_password(&self.conn) => {
 					let source = password.take().map(|(_, s)| s);
+					// A stored password the server refused is stale: it is not offered again.
+					if source == Some(Source::Keyring) {
+						secrets::keyring_forget(&self.conn);
+					}
 					self.send(Event::NeedPassword { rejected: source.is_some(), source });
 					loop {
 						match self.commands.recv() {

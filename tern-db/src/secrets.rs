@@ -1,4 +1,5 @@
-//! Passwords: `~/.pgpass`, then the Secret Service keyring, then the UI.
+//! Passwords: `~/.pgpass`, then the password store (the Secret Service, or under WSL Windows Credential Manager through
+//! the Windows `tern-db.exe`, DEC-049), then the UI.
 //!
 //! Nothing here writes a secret to a file. A `~/.pgpass` entry is matched on the
 //! connection's *configured* host, port, database and user: the `host` in
@@ -8,13 +9,14 @@
 use std::path::PathBuf;
 
 use crate::config::{Connection, Kind};
+use crate::keystore::{Backend, Native, StoreError, WindowsHelper};
 
 /// Where a password came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
 	/// A matching `~/.pgpass` line.
 	Pgpass,
-	/// The Secret Service keyring.
+	/// The password store: the Secret Service, or Windows Credential Manager.
 	Keyring,
 	/// Typed into the password prompt.
 	Prompt,
@@ -22,10 +24,10 @@ pub enum Source {
 
 impl Source {
 	/// For messages.
-	pub const fn label(self) -> &'static str {
+	pub fn label(self) -> &'static str {
 		match self {
 			Self::Pgpass => "~/.pgpass",
-			Self::Keyring => "the keyring",
+			Self::Keyring => store_name(),
 			Self::Prompt => "the prompt",
 		}
 	}
@@ -152,14 +154,14 @@ pub fn find_password(conn: &Connection) -> Found {
 			Err(e) => found.notes.push(format!("cannot read {}: {e}", path.display())),
 		}
 	}
-	// No keyring here: nothing to find, and nothing to report (the password prompt says so).
+	// No store here: nothing to find, and nothing to report (the password prompt says so).
 	if keyring_unavailable().is_some() {
 		return found;
 	}
 	match keyring_get(conn) {
 		Ok(Some(pw)) => found.password = Some((pw, Source::Keyring)),
 		Ok(None) => {}
-		Err(e) => found.notes.push(format!("keyring unavailable: {e}")),
+		Err(e) => found.notes.push(format!("{} unavailable: {e}", store_name())),
 	}
 	found
 }
@@ -175,12 +177,32 @@ fn too_open(_: &std::path::Path) -> bool {
 	false
 }
 
-/// Why the keyring cannot work here, or `None` when it may. On Linux the keyring is the Secret Service on the D-Bus session
-/// bus. Two things are missing in practice: no bus at all (a WSL distro without WSLg), and a bus that nothing serves
-/// `org.freedesktop.secrets` on (WSLg: the bus is there, gnome-keyring is not installed). Both are told apart from a
-/// working keyring by asking the bus daemon, never the Secret Service, so there is no unlock prompt: the name is owned,
-/// or the daemon can start something that will own it. Asked once.
-pub fn keyring_unavailable() -> Option<&'static str> {
+/// Why no password can be kept here, or `None` when one can. The store is the Secret Service when the session bus has
+/// one; under WSL otherwise the Windows `tern-db.exe` (Windows Credential Manager); else none. Nothing is run to
+/// find out: the helper is only looked for, and one that turns out unusable on its first call (too old, silent) is
+/// remembered as unavailable from then on.
+pub fn keyring_unavailable() -> Option<String> {
+	match store() {
+		Err(why) => Some(why.clone()),
+		Ok(s) => s.broken.lock().expect("broken lock").clone(),
+	}
+}
+
+/// What passwords are kept in, for messages: "the keyring" or "Windows Credential Manager".
+pub fn store_name() -> &'static str {
+	store().as_ref().map_or("the keyring", |s| s.name)
+}
+
+/// For the "Remember password" switch.
+pub fn store_hint() -> String {
+	match store() {
+		Ok(s) if s.windows => "Stored in Windows Credential Manager (through tern-db.exe), never in a file.".to_owned(),
+		_ => "Stored in the Secret Service, never in a file.".to_owned(),
+	}
+}
+
+/// The Secret Service verdict, asked once: the bus is checked, never the Secret Service, so there is no unlock prompt.
+fn native_unavailable() -> Option<&'static str> {
 	static WHY: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
 	*WHY.get_or_init(|| {
 		if session_bus_missing(std::env::var_os("DBUS_SESSION_BUS_ADDRESS").as_deref(), runtime_dir().as_deref()) {
@@ -189,6 +211,55 @@ pub fn keyring_unavailable() -> Option<&'static str> {
 			secret_service_verdict(ask_bus())
 		}
 	})
+}
+
+/// The store in use.
+pub struct ActiveStore {
+	backend: Box<dyn Backend>,
+	/// "the keyring" or "Windows Credential Manager".
+	name: &'static str,
+	/// It is Windows Credential Manager through the helper.
+	windows: bool,
+	/// Set once the store proved unusable (a helper that is too old or does not answer).
+	broken: std::sync::Mutex<Option<String>>,
+}
+
+impl ActiveStore {
+	pub fn new(backend: Box<dyn Backend>, name: &'static str, windows: bool) -> Self {
+		Self { backend, name, windows, broken: std::sync::Mutex::new(None) }
+	}
+
+	fn note(&self, e: StoreError) -> String {
+		if e.unavailable {
+			*self.broken.lock().expect("broken lock") = Some(e.message.clone());
+		}
+		e.message
+	}
+}
+
+/// Picks the store: the Secret Service when it is there, else under WSL the Windows helper, else none, with a reason
+/// that names every store that was tried.
+pub fn choose(
+	native: Option<&str>,
+	wsl: bool,
+	helper: impl FnOnce() -> Result<std::ffi::OsString, String>,
+	service: &str,
+) -> Result<ActiveStore, String> {
+	let Some(why_not_native) = native else {
+		return Ok(ActiveStore::new(Box::new(Native { service: service.to_owned() }), "the keyring", false));
+	};
+	if !wsl {
+		return Err(why_not_native.to_owned());
+	}
+	match helper() {
+		Ok(program) => Ok(ActiveStore::new(Box::new(WindowsHelper::new(program)), "Windows Credential Manager", true)),
+		Err(why) => Err(format!("{why_not_native}, and for Windows Credential Manager {why}")),
+	}
+}
+
+fn store() -> &'static Result<ActiveStore, String> {
+	static STORE: std::sync::OnceLock<Result<ActiveStore, String>> = std::sync::OnceLock::new();
+	STORE.get_or_init(|| choose(native_unavailable(), crate::wsl::detect(), crate::wsl::windows_helper, &service()))
 }
 
 /// What the session bus daemon said about `org.freedesktop.secrets`.
@@ -267,7 +338,7 @@ fn session_bus_missing(address: Option<&std::ffi::OsStr>, runtime_dir: Option<&s
 }
 
 /// The keyring service name; `TERN_DB_KEYRING_SERVICE` swaps it for tests.
-fn service() -> String {
+pub fn service() -> String {
 	std::env::var("TERN_DB_KEYRING_SERVICE").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "tern-db".to_owned())
 }
 
@@ -276,17 +347,32 @@ fn keyring_user(conn: &Connection) -> String {
 	format!("{}@{}:{}/{}", conn.user, conn.host, conn.port, conn.database)
 }
 
-fn keyring_get(conn: &Connection) -> Result<Option<String>, keyring::Error> {
-	match keyring::Entry::new(&service(), &keyring_user(conn))?.get_password() {
-		Ok(pw) => Ok(Some(pw)),
-		Err(keyring::Error::NoEntry) => Ok(None),
-		Err(e) => Err(e),
+fn keyring_get(conn: &Connection) -> Result<Option<String>, String> {
+	get_in(store().as_ref().map_err(Clone::clone)?, conn)
+}
+
+/// Stores `password` for `conn` in the password store.
+pub fn keyring_set(conn: &Connection, password: &str) -> Result<(), String> {
+	set_in(store().as_ref().map_err(Clone::clone)?, conn, password)
+}
+
+/// Forgets the stored password of `conn` (the server refused it). Nothing to forget, or no store, is fine.
+pub fn keyring_forget(conn: &Connection) {
+	if let Ok(store) = store() {
+		forget_in(store, conn);
 	}
 }
 
-/// Stores `password` in the keyring for `conn`.
-pub fn keyring_set(conn: &Connection, password: &str) -> Result<(), keyring::Error> {
-	keyring::Entry::new(&service(), &keyring_user(conn))?.set_password(password)
+fn get_in(store: &ActiveStore, conn: &Connection) -> Result<Option<String>, String> {
+	store.backend.get(&keyring_user(conn)).map_err(|e| store.note(e))
+}
+
+fn set_in(store: &ActiveStore, conn: &Connection, password: &str) -> Result<(), String> {
+	store.backend.set(&keyring_user(conn), password).map_err(|e| store.note(e))
+}
+
+fn forget_in(store: &ActiveStore, conn: &Connection) {
+	let _ = store.backend.delete(&keyring_user(conn)).map_err(|e| store.note(e));
 }
 
 #[cfg(test)]
@@ -478,6 +564,101 @@ mod tests {
 		let got = format!("{:?}", ask_bus());
 		assert_eq!(got, expect.to_str().unwrap());
 		assert_eq!(keyring_unavailable().is_none(), got == "Activatable");
+	}
+
+	/// A store in memory that counts what it is asked.
+	#[derive(Default)]
+	struct Memory {
+		held: std::sync::Mutex<std::collections::HashMap<String, String>>,
+		asked: std::sync::atomic::AtomicUsize,
+	}
+
+	impl Backend for std::sync::Arc<Memory> {
+		fn get(&self, user: &str) -> Result<Option<String>, StoreError> {
+			self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+			Ok(self.held.lock().unwrap().get(user).cloned())
+		}
+		fn set(&self, user: &str, password: &str) -> Result<(), StoreError> {
+			self.held.lock().unwrap().insert(user.to_owned(), password.to_owned());
+			Ok(())
+		}
+		fn delete(&self, user: &str) -> Result<(), StoreError> {
+			self.held.lock().unwrap().remove(user);
+			Ok(())
+		}
+	}
+
+	#[test]
+	fn the_secret_service_wins_and_the_helper_is_not_even_looked_for() {
+		let s = choose(None, true, || panic!("the helper was looked for"), "tern-db").unwrap();
+		assert_eq!((s.name, s.windows), ("the keyring", false));
+	}
+
+	#[test]
+	fn outside_wsl_there_is_no_helper_and_the_reason_is_the_secret_services() {
+		let why = choose(Some("there is no Secret Service"), false, || panic!("the helper was used"), "tern-db")
+			.err()
+			.unwrap();
+		assert_eq!(why, "there is no Secret Service");
+	}
+
+	#[test]
+	fn under_wsl_without_a_secret_service_the_windows_helper_is_the_store() {
+		let s = choose(Some("no bus"), true, || Ok("/mnt/c/x/tern-db.exe".into()), "tern-db").unwrap();
+		assert_eq!((s.name, s.windows), ("Windows Credential Manager", true));
+		assert!(s.broken.lock().unwrap().is_none());
+	}
+
+	#[test]
+	fn when_neither_store_works_the_reason_names_both() {
+		let why = choose(
+			Some("there is no Secret Service"),
+			true,
+			|| Err("there is no Windows tern-db.exe".into()),
+			"tern-db",
+		)
+		.err()
+		.unwrap();
+		assert!(
+			why.contains("Secret Service")
+				&& why.contains("Windows Credential Manager")
+				&& why.contains("no Windows tern-db.exe"),
+			"{why}"
+		);
+	}
+
+	#[test]
+	fn a_stored_password_is_found_and_forgotten_when_the_server_refuses_it() {
+		let c = conn("sql01", 1433, "Lego", "sa");
+		let memory = std::sync::Arc::new(Memory::default());
+		let store = ActiveStore::new(Box::new(memory.clone()), "the keyring", false);
+		assert_eq!(get_in(&store, &c).unwrap(), None);
+		set_in(&store, &c, "old").unwrap();
+		assert_eq!(get_in(&store, &c).unwrap().as_deref(), Some("old"));
+		forget_in(&store, &c);
+		assert_eq!(get_in(&store, &c).unwrap(), None);
+		forget_in(&store, &c);
+	}
+
+	#[test]
+	fn a_store_that_proved_unusable_is_remembered_as_unavailable() {
+		struct Old;
+		impl Backend for Old {
+			fn get(&self, _: &str) -> Result<Option<String>, StoreError> {
+				Err(StoreError { message: "tern-db.exe is older than 0.1.9".into(), unavailable: true })
+			}
+			fn set(&self, _: &str, _: &str) -> Result<(), StoreError> {
+				unreachable!()
+			}
+			fn delete(&self, _: &str) -> Result<(), StoreError> {
+				unreachable!()
+			}
+		}
+		let store = ActiveStore::new(Box::new(Old), "Windows Credential Manager", true);
+		let c = conn("h", 1, "d", "u");
+		assert!(store.broken.lock().unwrap().is_none());
+		assert!(get_in(&store, &c).unwrap_err().contains("older than 0.1.9"));
+		assert!(store.broken.lock().unwrap().as_deref().is_some_and(|m| m.contains("0.1.9")));
 	}
 
 	#[test]

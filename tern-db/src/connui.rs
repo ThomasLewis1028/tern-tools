@@ -156,7 +156,7 @@ pub enum Msg {
 	Trust(bool),
 	/// The read-only switch.
 	ReadOnly(bool),
-	/// Remember the password in the keyring.
+	/// Remember the password in the password store.
 	Remember(bool),
 	/// Fold or unfold "More options".
 	More,
@@ -1067,8 +1067,8 @@ impl Ui {
 						&& let (Some(pw), Ok(conn)) = (password, self.form.to_connection())
 					{
 						let note = match secrets::keyring_set(&conn, &pw) {
-							Ok(()) => "password stored in the keyring".to_owned(),
-							Err(e) => format!("could not store the password in the keyring: {e}"),
+							Ok(()) => format!("password stored in {}", secrets::store_name()),
+							Err(e) => format!("could not store the password in {}: {e}", secrets::store_name()),
 						};
 						self.notice = Some(note);
 					}
@@ -2042,11 +2042,13 @@ impl Ui {
 					.icon("lock")
 					.head("Password for the test")
 					.meta(match (*rejected, f.mssql(), secrets::keyring_unavailable().is_some()) {
-						(true, _, _) => "The password was refused.",
-						(false, true, true) => "There is no keyring here.",
-						(false, false, true) => "Not in ~/.pgpass, and there is no keyring here.",
-						(false, true, false) => "Not in the keyring.",
-						(false, false, false) => "Not in ~/.pgpass or the keyring.",
+						(true, _, _) => "The password was refused.".to_owned(),
+						(false, true, true) => "There is nowhere to keep a password here.".to_owned(),
+						(false, false, true) => {
+							"Not in ~/.pgpass, and there is nowhere to keep a password here.".to_owned()
+						}
+						(false, true, false) => format!("Not in {}.", secrets::store_name()),
+						(false, false, false) => format!("Not in ~/.pgpass or {}.", secrets::store_name()),
 					})
 					.end(run)
 					.child(
@@ -2067,9 +2069,9 @@ impl Ui {
 					);
 				if secrets::keyring_unavailable().is_none() {
 					card = card.child(
-						ui::switch("Remember in keyring")
+						ui::switch("Remember password")
 							.key("remember")
-							.hint("Stored in the Secret Service, never in a file.")
+							.hint(secrets::store_hint())
 							.on(f.remember)
 							.on_change(|c| Msg::Remember(c.value.as_bool().unwrap_or(false)).into()),
 					);

@@ -200,7 +200,7 @@ impl App {
 		}
 	}
 
-	/// The password prompt, inline: the field, "Remember in keyring", Connect.
+	/// The password prompt, inline: the field, "Remember password", Connect.
 	fn login(&self, l: &Link, key: &str, rejected: bool, source: Option<Source>) -> Node<Msg> {
 		let c = &l.conn;
 		let why = if rejected {
@@ -209,12 +209,12 @@ impl App {
 			if c.kind == crate::config::Kind::Postgres {
 				format!("Not in ~/.pgpass, and {why}.")
 			} else {
-				format!("There is no keyring: {why}.")
+				format!("There is nowhere to keep a password: {why}.")
 			}
 		} else if c.kind == crate::config::Kind::Postgres {
-			"Not in ~/.pgpass or the keyring.".to_owned()
+			format!("Not in ~/.pgpass or {}.", crate::secrets::store_name())
 		} else {
-			"Not in the keyring.".to_owned()
+			format!("Not in {}.", crate::secrets::store_name())
 		};
 		let (k1, k2, k3, k4) = (key.to_owned(), key.to_owned(), key.to_owned(), key.to_owned());
 		let input = ui::input()
@@ -244,9 +244,9 @@ impl App {
 		// Without a keyring there is nothing to remember into: no switch, and the line above says why.
 		if crate::secrets::keyring_unavailable().is_none() {
 			card = card.child(
-				ui::switch("Remember in keyring")
+				ui::switch("Remember password")
 					.key("remember")
-					.hint("Stored in the Secret Service, never in a file.")
+					.hint(crate::secrets::store_hint())
 					.on(l.remember)
 					.on_change(move |c| Msg::Remember(k4.clone(), c.value.as_bool().unwrap_or(false))),
 			);
@@ -303,7 +303,8 @@ impl App {
 		if let Some(why) = &l.keyring_failed {
 			body = body.child(
 				ui::text(spans![
-					ui::span(format!("The password was not stored in the keyring: {why}")).style("warning")
+					ui::span(format!("The password was not stored in {}: {why}", crate::secrets::store_name()))
+						.style("warning")
 				])
 				.key("keyring"),
 			);

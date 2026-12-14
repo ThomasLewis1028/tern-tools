@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use tern_db::connui::{self, Start};
-use tern_db::{app, config};
+use tern_db::{app, config, keystore};
 
 /// A database client for Tern.
 #[derive(Parser)]
@@ -52,6 +52,13 @@ enum Command {
 		#[arg(long)]
 		popup: bool,
 	},
+	/// Keep a password in this machine's password store (Windows Credential Manager on Windows). The WSL build of
+	/// tern-db runs the Windows `tern-db.exe secret …` for this. `set` reads `{"password":"…"}` from stdin; `get`
+	/// prints it. Exit codes: 0 ok, 3 no entry, 1 an error (the reason on stderr).
+	Secret {
+		#[command(subcommand)]
+		op: SecretCommand,
+	},
 	/// Edit one connection in the form.
 	Edit {
 		/// The connection's name.
@@ -62,8 +69,49 @@ enum Command {
 	},
 }
 
+/// What `tern-db secret` does.
+#[derive(Subcommand)]
+enum SecretCommand {
+	/// Print the password under the user key as `{"password":"…"}`; exit 3 when there is none.
+	Get {
+		/// The store's user key: `user@host:port/database`.
+		#[arg(long)]
+		user: String,
+	},
+	/// Store the password given on stdin as `{"password":"…"}`.
+	Set {
+		/// The store's user key: `user@host:port/database`.
+		#[arg(long)]
+		user: String,
+	},
+	/// Forget the password under the user key.
+	Delete {
+		/// The store's user key: `user@host:port/database`.
+		#[arg(long)]
+		user: String,
+	},
+}
+
 fn main() -> ExitCode {
 	let cli = Cli::parse();
+	// A plain program: no terminal, no Surface Protocol, no configuration.
+	if let Some(Command::Secret { op }) = &cli.command {
+		let (op, user) = match op {
+			SecretCommand::Get { user } => (keystore::Op::Get, user),
+			SecretCommand::Set { user } => (keystore::Op::Set, user),
+			SecretCommand::Delete { user } => (keystore::Op::Delete, user),
+		};
+		let native = keystore::Native { service: tern_db::secrets::service() };
+		let code = keystore::run_secret(
+			op,
+			user,
+			&native,
+			&mut std::io::stdin().lock(),
+			&mut std::io::stdout().lock(),
+			&mut std::io::stderr().lock(),
+		);
+		return ExitCode::from(code);
+	}
 	if cli.tsp_stdio {
 		tern_db::stdio::enable();
 	}
@@ -113,7 +161,7 @@ fn run(command: &Command, path: &std::path::Path) -> Result<(), String> {
 			}
 			app::run(path.to_owned(), name.clone()).map_err(|e| e.to_string())
 		}
-		Command::Add { .. } | Command::Connections { .. } | Command::Edit { .. } => Ok(()),
+		Command::Add { .. } | Command::Connections { .. } | Command::Edit { .. } | Command::Secret { .. } => Ok(()),
 	}
 }
 

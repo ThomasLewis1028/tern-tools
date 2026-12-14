@@ -82,14 +82,21 @@ pub fn test(
 	}
 	let mut pw: Option<String> = password.map(str::to_owned);
 	let from_store = pw.is_none();
+	let mut stored = false;
 	if from_store && secrets::needs_password(conn) {
-		pw = secrets::find_password(conn).password.map(|(p, _)| p);
+		let found = secrets::find_password(conn).password;
+		stored = found.as_ref().is_some_and(|(_, source)| *source == secrets::Source::Keyring);
+		pw = found.map(|(p, _)| p);
 	}
 	step("Logging in…");
 	let target = Target::new(conn.clone(), via);
 	let mut driver = match driver::connect(&target, pw.as_deref()) {
 		Ok(d) => d,
 		Err(e) if e.is_auth() && secrets::needs_password(conn) => {
+			// A stored password the server refused is stale: it is not offered again.
+			if from_store && pw.is_some() && stored {
+				secrets::keyring_forget(conn);
+			}
 			return Err(Failure::NeedPassword { rejected: pw.is_some() });
 		}
 		Err(e) => return Err(Failure::Other(e.to_string())),
