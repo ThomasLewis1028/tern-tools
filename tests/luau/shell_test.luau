@@ -354,6 +354,27 @@ eq(
 	"\"$HOME\"'/.local/share/tern-db/bin/tern-db' add"
 )
 
+-- The Windows tern-db.exe that WSL asks to keep passwords (DEC-049): its path as WSL spells it, handed over as an
+-- environment variable in front of the program.
+local HELPER_WIN = "C:\\Users\\Thomas Lewis\\AppData\\Local\\Tern\\plugin-data\\db\\bin\\1271baf00115\\tern-db.exe"
+local HELPER = "/mnt/c/Users/Thomas Lewis/AppData/Local/Tern/plugin-data/db/bin/1271baf00115/tern-db.exe"
+eq("the helper's path as WSL spells it", shell.path("wsl", HELPER_WIN), HELPER)
+eq(
+	"the helper path goes in front of tern-db in WSL",
+	shell.line({ program = WSL_BIN, args = { "--config", { q = SHARED }, "open", { q = "Sales" } }, env = { TERN_DB_WINDOWS_HELPER = HELPER } }, WSL_TARGET),
+	"TERN_DB_WINDOWS_HELPER='" .. HELPER .. "' \"$HOME\"'/.local/share/tern-db/bin/tern-db' --config '/mnt/c/Users/Thomas Lewis/AppData/Roaming/tern-db/connections.toml' open 'Sales'"
+)
+eq(
+	"and in a popup's line, which then ends the shell",
+	shell.line({ program = "tern-db", args = { "add", "--popup" }, env = { TERN_DB_WINDOWS_HELPER = HELPER }, then_exit = true }, WSL_TARGET),
+	"TERN_DB_WINDOWS_HELPER='" .. HELPER .. "' 'tern-db' add --popup; exit"
+)
+eq(
+	"a quote in the path is quoted, not spliced",
+	shell.line({ program = "tern-db", env = { TERN_DB_WINDOWS_HELPER = "/mnt/c/it's/tern-db.exe" } }, WSL_TARGET),
+	"TERN_DB_WINDOWS_HELPER='/mnt/c/it'\\''s/tern-db.exe' 'tern-db'"
+)
+
 -- A popup pane ends with the program: the shell's own "exit afterwards".
 local function popup(target)
 	return shell.line({ program = EXE, args = { "add", "--popup" }, then_exit = true }, target)

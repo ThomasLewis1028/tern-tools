@@ -239,12 +239,27 @@ local function float_pane(cx)
 	return pane_id
 end
 
+local launch_now
+
 -- Opens a tab named `name` with a shell and runs `<program> <args>` in it, written for that shell. `args` are words
 -- after the program: plain strings are quoted when needed, { q = text } always. `config` is the connections file to
 -- give it, when one is known.
 -- With `popup`, the tab is a pane floated over the focused one instead (Tern floats only panes of a tab, and tern-db is given
 -- `--popup`, which needs 0.1.7), and it closes when tern-db ends.
+-- In WSL, passwords are remembered by the Windows tern-db.exe (DEC-049): it is installed first when it is missing, and
+-- tern-db is told where it is (TERN_DB_WINDOWS_HELPER). Everything else starts at once.
 local function launch(cx, found: any, name: string, args: { any }, config: string?, popup: boolean?)
+	if found.wsl and not TEST_WSL then
+		install.ensure_helper(cx, found.wsl, function(helper, cx2)
+			found.helper = helper
+			launch_now(cx2, found, name, args, config, popup)
+		end)
+	else
+		launch_now(cx, found, name, args, config, popup)
+	end
+end
+
+function launch_now(cx, found: any, name: string, args: { any }, config: string?, popup: boolean?)
 	local pane_id = nil
 	local floating = false
 	if popup then
@@ -296,7 +311,8 @@ local function launch(cx, found: any, name: string, args: { any }, config: strin
 			table.insert(words, a)
 		end
 		-- A popup's shell ends with tern-db (`; exit`), and Tern closes the pane when its shell ends.
-		return shell.line({ program = found.program, args = words, then_exit = floating }, target)
+		local env = if found.wsl and found.helper then { TERN_DB_WINDOWS_HELPER = found.helper } else nil
+		return shell.line({ program = found.program, args = words, env = env, then_exit = floating }, target)
 	end
 	type_when_ready(pane_id, name, build, 0)
 end

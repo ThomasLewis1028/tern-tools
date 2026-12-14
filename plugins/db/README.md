@@ -60,9 +60,11 @@ The plugin decides this before the tab exists: from Settings › General › She
   history and window state stay in WSL's own XDG folders (`~/.local/share/tern-db`).
 - **Sign-in from WSL.** SQL logins, PostgreSQL passwords and Entra (`az login` inside WSL) work. **Windows (domain) sign-in does
   not yet**: that is the Windows build's SSPI. A PowerShell or cmd tab still runs `tern-db.exe` natively and can use it.
-- **Passwords.** WSL usually has no Secret Service, so there is no keyring: the password prompt says so and leaves out
-  "Remember in keyring" (tern-db 0.1.4 and newer; older ones show the switch and fail when it is used). `~/.pgpass` inside WSL
-  works as usual; the password is otherwise asked for at each connect.
+- **Passwords.** WSL has no Secret Service, so the plugin also installs the Windows `tern-db.exe` (the same download native Windows
+  uses, into the plugin's Windows data folder) and tells the WSL tern-db where it is (`TERN_DB_WINDOWS_HELPER=/mnt/c/…`).
+  "Remember password" then keeps SQL Server and PostgreSQL passwords in **Windows Credential Manager**, shared with a native
+  tern-db.exe (tern-db 0.1.9 and newer; with an older one the prompt says there is nowhere to keep a password). "Update tern-db"
+  updates both copies. `~/.pgpass` inside WSL works as usual.
 - **Show shell detection** also says where tern-db runs in WSL, and its version.
 
 When Tern reports nothing it can be recognised by, the plugin writes a line every Windows shell reads (an unquoted

@@ -467,3 +467,16 @@ connection…** and **Manage database connections** (and the picker's last two r
 `--popup`, so the plugin leaves it out for those (the form then offers Open now, and the pane stays until closed). See tern-db DEC-046
 and DEC-047. db 0.2.7 needs no new tern-db to work, only for the popups to close cleanly.
 
+## DEC-014 - db: in WSL the plugin also installs the Windows tern-db.exe, as the password helper
+
+**Date:** 2026-12-14
+**Status:** Decided
+
+WSL has no Secret Service, so the WSL tern-db remembers passwords by running the Windows `tern-db.exe secret …` (tern-db DEC-049).
+In WSL mode the plugin therefore installs the Windows build too: the same release asset and the same plugin-data folder native
+Windows uses (so a Windows tab and a WSL tab share one copy), before the first launch that needs it, without asking (the WSL
+copy was already agreed to). It passes the path as `TERN_DB_WINDOWS_HELPER=/mnt/c/…` in the line typed into the WSL shell (an
+environment prefix from `shell.line`'s `env`, translated like the connections file), and leaves it out when `tern-db.exe` is
+already on WSL's PATH. "Update tern-db" updates the WSL copy and then, once that download is done, the Windows copy; the daily
+check speaks of the older of the two. A failed helper download only means passwords are not remembered; the window still opens.
+db 0.2.8 needs tern-db 0.1.9 for the passwords to be kept.

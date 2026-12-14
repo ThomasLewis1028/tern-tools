@@ -21,6 +21,10 @@
 -- The Linux archive is downloaded and checked on the Windows side like the others, unpacked with tar.exe, then copied
 -- with `wsl.exe -e sh -c` into ~/.local/share/tern-db/bin/tern-db (ext4: a binary on /mnt/c is slow and may not execute).
 -- Lookup there: `tern-db` on WSL's PATH, then that copy. Every wsl.exe call is argv, never a command string.
+-- WSL has no Secret Service, so a password is remembered by the Windows tern-db.exe (tern-db 0.1.9, `tern-db secret`,
+-- Windows Credential Manager): in WSL mode the plugin also installs the Windows build the way native Windows does (same
+-- release asset, same plugin-data folder), and window.luau passes its /mnt/c path as TERN_DB_WINDOWS_HELPER. Updating
+-- tern-db updates both; the update check speaks of the older of the two.
 --
 -- Tests only: TERN_DB_GITHUB_API replaces https://api.github.com and TERN_DB_GITHUB_WEB replaces https://github.com
 -- (a local server then plays GitHub over plain http). Nothing else reads them.
@@ -47,6 +51,8 @@ local WSL_KV_KEY = "tern_db_wsl"
 -- Where the Linux build goes inside WSL, relative to $HOME.
 local WSL_BIN = ".local/share/tern-db/bin/tern-db"
 local WSL_TIMEOUT_MS = 30 * 1000
+local IDLE_POLL_MS = 500
+local IDLE_TRIES = 240
 
 -- The WSL the plugin currently works against (set by window.luau from Settings › Shell), or nil for native tern-db.
 -- Decides which copy "downloaded_version" and the update check speak of.
@@ -162,10 +168,18 @@ end
 function install.downloaded_version(): string?
 	if current_wsl then
 		local ok, value = pcall(tern.kv.get, WSL_KV_KEY)
-		if ok and type(value) == "table" and type(value.version) == "string" then
-			return value.version
+		if not (ok and type(value) == "table" and type(value.version) == "string") then
+			return nil
 		end
-		return nil
+		-- The Windows copy (the password helper) is updated with it: the older of the two is what is installed.
+		local helper = downloaded()
+		if helper and tern.fs.exists(helper.path) then
+			local mine, theirs = parse_version(value.version), parse_version(helper.version)
+			if mine and theirs and compare(theirs, mine) < 0 then
+				return helper.version
+			end
+		end
+		return value.version
 	end
 	local copy = downloaded()
 	if copy and tern.fs.exists(copy.path) then
@@ -897,7 +911,7 @@ end
 
 -- "Update tern-db": replaces the downloaded copy (inside WSL when `w` is given) when a newer release exists. A tern-db
 -- from anywhere else is the user's to update.
-function install.update(cx, w)
+local function update_one(cx, w)
 	local function with(found, cx2)
 		if not found then
 			install.offer(cx2, function() end, w)
@@ -953,6 +967,69 @@ function install.update(cx, w)
 		install.resolve_wsl(cx, w, with)
 	else
 		install.resolve(cx, with)
+	end
+end
+
+-- Calls fn(cx) once no download is running (a download in flight ends in one of many places, so this waits for the flag).
+local function after_idle(cx, fn, tries: number?)
+	local left = tries or 0
+	if not busy or left >= IDLE_TRIES then
+		fn(cx)
+		return
+	end
+	tern.timer(IDLE_POLL_MS, function(cx2)
+		if cx2 then
+			after_idle(cx2, fn, left + 1)
+		end
+	end)
+end
+
+-- The Windows tern-db.exe that WSL asks to keep passwords (see the header): done(helper, cx), where `helper` is its path as
+-- WSL spells it (/mnt/c/…), or nil when WSL finds it by its name on PATH, or when there is none. A missing one is downloaded
+-- (the WSL copy was already agreed to) unless a download is running; a failure only means passwords are not remembered.
+function install.ensure_helper(cx, w, done)
+	if not WINDOWS or not w then
+		done(nil, cx)
+		return
+	end
+	install.resolve(cx, function(found, cx2)
+		if found then
+			done(install.helper_path(w, found), cx2)
+			return
+		end
+		if busy then
+			done(nil, cx2)
+			return
+		end
+		install.download(cx2, function(got, cx3)
+			done(install.helper_path(w, got), cx3)
+		end, nil)
+	end)
+end
+
+-- A native `found` as WSL's TERN_DB_WINDOWS_HELPER: its /mnt path, nil for a bare name (WSL's PATH has the Windows one).
+function install.helper_path(w, found): string?
+	if not found or not found.program or not found.program:find("[\\/]") then
+		return nil
+	end
+	return w.mnt(found.program)
+end
+
+-- The Windows copy is kept up to date with the WSL one: updated when this plugin downloaded it, installed when absent.
+local function update_helper(cx)
+	install.resolve(cx, function(found, cx2)
+		if not found then
+			install.download(cx2, function() end, nil)
+		elseif found.source == "downloaded" then
+			update_one(cx2, nil)
+		end
+	end)
+end
+
+function install.update(cx, w)
+	update_one(cx, w)
+	if w and WINDOWS then
+		after_idle(cx, update_helper)
 	end
 end
 
