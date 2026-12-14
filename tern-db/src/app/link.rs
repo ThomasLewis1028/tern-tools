@@ -71,12 +71,15 @@ pub(super) struct Link {
 	// The sidebar.
 	/// The catalogs read so far, by database; `""` for an engine with one database per connection.
 	pub catalogs: HashMap<String, Catalog>,
-	/// The databases of a server that has several, as of the last catalog.
-	pub databases: Vec<String>,
+	/// Every database the login can open on the server, as of the last listing (DEC-044): what is shown is chosen from
+	/// these.
+	pub server_dbs: Vec<DatabaseName>,
 	/// The database a console without one of its own works in (SQL Server: the login's default).
 	pub default_database: Option<String>,
 	/// Databases whose catalog has been asked for and has not come yet.
 	pub db_loading: HashSet<String>,
+	/// What each catalog (read or on its way) covers, so a changed choice of schemas reads it again.
+	pub scopes: HashMap<String, Scope>,
 	pub catalog_err: Option<String>,
 	pub catalog_loading: bool,
 	pub show_system: bool,
@@ -122,9 +125,10 @@ impl Link {
 			remember: false,
 			keyring_failed: None,
 			catalogs: HashMap::new(),
-			databases: Vec::new(),
+			server_dbs: Vec::new(),
 			default_database: None,
 			db_loading: HashSet::new(),
+			scopes: HashMap::new(),
 			catalog_err: None,
 			catalog_loading: false,
 			show_system: false,
@@ -138,6 +142,31 @@ impl Link {
 	/// Whether a worker is (or was, and has not been stopped) behind this link.
 	pub(super) fn started(&self) -> bool {
 		self.commands.is_some()
+	}
+
+	/// The databases the sidebar lists, in the server's order: the ones chosen (or every one that is not the engine's
+	/// own), whose catalogs are read.
+	pub(super) fn shown_databases(&self) -> Vec<String> {
+		self.conn
+			.visibility
+			.databases_shown(&self.server_dbs, self.show_system)
+			.into_iter()
+			.map(str::to_owned)
+			.collect()
+	}
+
+	/// Whether `database` is one the sidebar shows.
+	pub(super) fn shows_database(&self, database: &str) -> bool {
+		self.conn.visibility.shows_database(&self.server_dbs, self.show_system, database)
+	}
+
+	/// What a read of `database`'s catalog covers: the schemas chosen for it, else every one that is not the engine's
+	/// own (those too with the "System" toggle).
+	pub(super) fn scope_of(&self, database: &str) -> Scope {
+		match self.conn.visibility.schemas_of(database) {
+			Some(chosen) => Scope::only(chosen.to_vec()),
+			None => Scope { system: self.show_system, schemas: None },
+		}
 	}
 
 	/// The catalog of `database` (`None`: the one a console without a database works in).
@@ -219,9 +248,10 @@ impl Link {
 		self.keyring_failed = None;
 		self.run_on_connect = None;
 		self.catalogs.clear();
-		self.databases.clear();
+		self.server_dbs.clear();
 		self.default_database = None;
 		self.db_loading.clear();
+		self.scopes.clear();
 		self.catalog_err = None;
 		self.catalog_loading = false;
 		self.side_rows.clear();

@@ -4,7 +4,7 @@
 //! progress and a failure appear inline in its card. Also the window's frame around it (DEC-027): the page, the
 //! way back from the add and manage screens, and the keys of the sidebar.
 
-use tern_sdk::ui::{ActButton, Bound, Extent, View};
+use tern_sdk::ui::{ActButton, Actions, Bound, Extent, MenuItem, View};
 
 use super::*;
 use crate::registry;
@@ -51,12 +51,9 @@ enum At {
 impl App {
 	// ---- the page -----------------------------------------------------------------------------------------
 
-	/// What is drawn: the add or manage screen when one is open, else the window.
+	/// What is drawn: the window, with the add, edit or manage screen over it when one is open (DEC-046).
 	pub(super) fn window_view(&self) -> View<Msg> {
-		match &self.conn_ui {
-			Some(ui) => ui.view(),
-			None => self.view(),
-		}
+		self.view()
 	}
 
 	/// Where the keys go after the render, as a node id (`None` inside: nowhere).
@@ -119,6 +116,12 @@ impl App {
 			.gap("sm")
 			.align("center")
 			.on_click(Msg::ConnToggle(key.clone()))
+			.actions(Self::conn_menu(l))
+			.on_action("choose-databases", Msg::ChooseDatabases(key.clone()))
+			.on_action("refresh", Msg::SideRefresh(key.clone()))
+			.on_action("connect", Msg::ConnReconnect(key.clone()))
+			.on_action("disconnect", Msg::ConnDisconnect(key.clone()))
+			.on_action("edit-connection", Msg::ConnEdit(key.clone()))
 			.child(
 				ui::button("")
 					.key("chev")
@@ -261,8 +264,10 @@ impl App {
 			spans![ui::span(format!("Could not read the schema: {e}")).style("error")]
 		} else if l.catalog_loading && l.catalogs.is_empty() {
 			spans![ui::span("Reading the schema…").style("muted")]
-		} else if !l.databases.is_empty() {
-			spans![ui::span("Databases ").style("strong"), ui::span(l.databases.len().to_string()).style("muted")]
+		} else if !l.server_dbs.is_empty() {
+			let (shown, all) = (l.shown_databases().len(), l.server_dbs.len());
+			let count = if shown == all { shown.to_string() } else { format!("{shown} of {all}") };
+			spans![ui::span("Databases ").style("strong"), ui::span(count).style("muted")]
 		} else if let Some(c) = l.catalogs.get("") {
 			spans![
 				ui::span("Schema ").style("strong"),
@@ -303,7 +308,15 @@ impl App {
 				.key("keyring"),
 			);
 		}
-		if !l.catalogs.is_empty() {
+		if l.side_rows.is_empty() && !l.server_dbs.is_empty() && !l.catalog_loading {
+			body = body.child(
+				ui::text(spans![
+					ui::span("No database is shown. Right-click the connection, then Choose databases…").style("muted")
+				])
+				.key("none"),
+			);
+		}
+		if !l.side_rows.is_empty() {
 			let (k1, k2) = (key.to_owned(), key.to_owned());
 			let mut list = ui::list()
 				.key("rows")
@@ -316,7 +329,7 @@ impl App {
 				list = list.selected(format!("{}.{i}", rows_id(key)));
 			}
 			for (i, r) in l.side_rows.iter().enumerate() {
-				list = list.child(side_item(i, r));
+				list = list.child(side_item(i, r, key));
 			}
 			body = body.child(list);
 			if here
@@ -477,10 +490,9 @@ impl App {
 			self.link.expanded.insert(id);
 			if let Target::Database(db) = &target
 				&& !self.link.catalogs.contains_key(db)
-				&& let Some(m) = &self.link.meta
+				&& !self.link.db_loading.contains(db)
 			{
-				self.link.db_loading.insert(db.clone());
-				let _ = m.send(MetaCommand::Refresh { system: self.link.show_system, database: Some(db.clone()) });
+				self.request_catalog(db);
 			}
 		}
 		self.rebuild_side();
@@ -697,7 +709,7 @@ impl App {
 	/// Shows the add form or the connections list in place of the window.
 	pub(super) fn open_conn_ui(&mut self, start: connui::Start) {
 		let hosts = crate::sshconfig::hosts(&crate::sshconfig::default_path());
-		self.conn_ui = Some(connui::Ui::new(self.config.clone(), self.waker.clone(), &start, hosts));
+		self.conn_ui = Some(connui::Ui::new(self.config.clone(), self.waker.clone(), &start, hosts).embedded());
 	}
 
 	pub(super) fn conn_ui_update(&mut self, m: connui::Msg) {
@@ -719,12 +731,16 @@ impl App {
 	pub(super) fn after_conn_ui(&mut self) {
 		let Some(ui) = &mut self.conn_ui else { return };
 		ui.drain();
+		// A save, a copy or a delete shows in the sidebar at once, behind the screen that is still open.
+		if ui.take_changed() {
+			self.reload_registry();
+		}
+		let Some(ui) = &mut self.conn_ui else { return };
 		if !ui.quit {
 			return;
 		}
 		let open = ui.open_after.take();
 		self.conn_ui = None;
-		self.reload_registry();
 		if let Some(name) = open
 			&& let Some(id) = self.links().into_iter().find(|l| l.conn.name == name).map(|l| l.id.clone())
 		{
@@ -739,6 +755,32 @@ impl App {
 	/// Reads the connections file again: new connections appear in the sidebar, deleted ones go (with their open
 	/// consoles, whose files stay), and one whose settings changed is disconnected so that it logs in again with them.
 	pub(super) fn reload_registry(&mut self) {
+		self.reload_registry_of(false);
+	}
+
+	/// Looks at the connections file once a second and reads it again when anyone else changed it (another window's
+	/// form, a text editor): the sidebar follows without a restart (DEC-047). A file that is unreadable, or has no
+	/// connection in it, is said once and the window keeps what it has.
+	pub(super) fn poll_config(&mut self) {
+		if self.config_polled.elapsed() < Duration::from_secs(1) {
+			return;
+		}
+		self.config_polled = Instant::now();
+		let sig = file_sig(&self.config);
+		if sig != self.config_sig {
+			self.config_sig = sig;
+			self.reload_registry_of(true);
+		}
+	}
+
+	/// Remembers the file as it is now: this window wrote it, so reading it back is not news.
+	pub(super) fn config_seen(&mut self) {
+		self.config_sig = file_sig(&self.config);
+	}
+
+	/// [`Self::reload_registry`]; `watching`: an empty file is a notice, not the end of the window.
+	fn reload_registry_of(&mut self, watching: bool) {
+		self.config_seen();
 		let conns = match config::load(&self.config) {
 			Ok(c) => c,
 			Err(e) => {
@@ -747,8 +789,12 @@ impl App {
 			}
 		};
 		if conns.is_empty() {
-			self.notice = Some("No connections are left".to_owned());
-			self.quit = true;
+			if watching {
+				self.notice = Some("connections.toml has no connections now: keeping the ones shown".to_owned());
+			} else {
+				self.notice = Some("No connections are left".to_owned());
+				self.quit = true;
+			}
 			return;
 		}
 		let wanted: Vec<ConnId> = conns.iter().map(ConnId::of).collect();
@@ -769,12 +815,21 @@ impl App {
 			self.others.retain(|l| l.id != gone);
 		}
 		self.consoles.active = self.consoles.index_of(active_id).unwrap_or(0);
+		let mut reshown: Vec<ConnId> = Vec::new();
 		for (order, conn) in conns.into_iter().enumerate() {
 			let id = ConnId::of(&conn);
 			match self.link_of_mut(&id) {
 				Some(l) => {
 					l.order = order;
-					if l.conn != conn {
+					// Which databases and schemas show is not a login setting: it applies to the open connection.
+					let mut same_login = conn.clone();
+					same_login.visibility = l.conn.visibility.clone();
+					if same_login == l.conn {
+						if l.conn.visibility != conn.visibility {
+							l.conn.visibility = conn.visibility;
+							reshown.push(id);
+						}
+					} else if l.conn != conn {
 						l.stop();
 						l.open = false;
 						l.conn = conn;
@@ -783,6 +838,9 @@ impl App {
 				}
 				None => self.others.push(Link::idle(conn, order)),
 			}
+		}
+		for id in reshown {
+			self.with_link(&id, Self::apply_visibility);
 		}
 		self.save_window();
 	}
@@ -797,7 +855,7 @@ impl App {
 }
 
 /// One sidebar row as a list item: chevron or marker, indented name, muted detail, marker at the end.
-pub(super) fn side_item(i: usize, r: &sidebar::Row) -> ui::Item<Msg> {
+pub(super) fn side_item(i: usize, r: &sidebar::Row, conn: &str) -> ui::Item<Msg> {
 	let indent = "\u{2003}".repeat(r.depth * 2);
 	let label = match &r.target {
 		Target::Relation(..) => spans![indent, ui::span(r.label.clone()).style("strong")],
@@ -821,5 +879,36 @@ pub(super) fn side_item(i: usize, r: &sidebar::Row) -> ui::Item<Msg> {
 	if r.value == "PK" {
 		item = item.tone("accent");
 	}
-	item
+	if r.hidden {
+		item = item.tone("muted");
+	}
+	row_menu(item, r, conn)
+}
+
+/// The right-click menu of a database or schema row (DEC-044): choose what to show, or hide this one.
+fn row_menu(item: ui::Item<Msg>, r: &sidebar::Row, conn: &str) -> ui::Item<Msg> {
+	let key = conn.to_owned();
+	match &r.target {
+		Target::Database(db) if !db.is_empty() && r.hidden => {
+			let (k, d) = (key, db.clone());
+			item.actions(Actions::new().menu(MenuItem::new("show-database", "Show this database").icon("eye")))
+				.on_action("show-database", Msg::ShowDatabase(k, d))
+		}
+		Target::Database(db) if !db.is_empty() => {
+			let (k1, k2, d1, d2) = (key.clone(), key, db.clone(), db.clone());
+			item.actions(
+				Actions::new()
+					.menu(MenuItem::new("choose-schemas", "Choose schemas…").icon("list-checks"))
+					.menu(MenuItem::new("hide-database", "Hide this database").icon("eye-off")),
+			)
+			.on_action("choose-schemas", Msg::ChooseSchemas(k1, d1))
+			.on_action("hide-database", Msg::HideDatabase(k2, d2))
+		}
+		Target::Schema(db, schema) if !db.is_empty() => {
+			let (k, d, s) = (key, db.clone(), schema.clone());
+			item.actions(Actions::new().menu(MenuItem::new("hide-schema", "Hide this schema").icon("eye-off")))
+				.on_action("hide-schema", Msg::HideSchema(k, d, s))
+		}
+		_ => item,
+	}
 }

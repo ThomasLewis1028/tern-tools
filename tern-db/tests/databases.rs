@@ -15,6 +15,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use tern_db::catalog::Scope;
 use tern_db::config::{Connection, Kind, SslMode};
 use tern_db::driver::{self, DbError, Driver, Follow, Page, Remote, Request, Sessions, Shape, Sink, Target};
 use tern_db::rowedit::{self, EditCommand, EditOutput};
@@ -43,6 +44,7 @@ fn target(read_only: bool) -> Target {
 			encrypt: None,
 			trust_server_certificate: None,
 			token_command: None,
+			visibility: tern_db::config::Visibility::default(),
 		},
 		via: None,
 		database: None,
@@ -130,24 +132,24 @@ fn relation_names(cat: &tern_db::catalog::Catalog) -> Vec<&str> {
 
 #[test]
 #[ignore = "needs a PostgreSQL: see tests/postgres.rs"]
-fn the_catalog_lists_every_database_and_says_which_it_is_in() {
+fn the_listing_names_every_database_and_says_which_it_is_in() {
 	let alt = Alt::new("list");
 	let mut sessions = Sessions::new(alt.remote(true));
-	let cat = sessions.session(None).expect("log in").load_catalog(None, false).expect("catalog");
-	assert_eq!(cat.database.as_deref(), Some(alt.home.as_str()), "the database the session is logged in to");
-	assert!(cat.databases.contains(&alt.home), "{:?}", cat.databases);
-	assert!(cat.databases.contains(&alt.name), "{:?}", cat.databases);
-	assert!(
-		!cat.databases.iter().any(|n| n == "template0" || n == "template1"),
-		"templates are never listed: {:?}",
-		cat.databases
-	);
-	// Each database's own catalog lists the same databases and says which it is.
-	let there =
-		sessions.session(Some(&alt.name)).expect("log in").load_catalog(Some(&alt.name), false).expect("catalog");
-	assert_eq!(there.database.as_deref(), Some(alt.name.as_str()));
-	// (Other tests make and drop databases beside this one, so the lists are compared for these two only.)
-	assert!(there.databases.contains(&alt.home) && there.databases.contains(&alt.name), "{:?}", there.databases);
+	let list = sessions.session(None).expect("log in").list_databases().expect("the listing");
+	assert_eq!(list.current, alt.home, "the database the session is logged in to");
+	let names: Vec<&str> = list.databases.iter().map(|d| d.name.as_str()).collect();
+	assert!(names.contains(&alt.home.as_str()), "{names:?}");
+	assert!(names.contains(&alt.name.as_str()), "{names:?}");
+	assert!(!names.iter().any(|n| *n == "template0" || *n == "template1"), "templates are never listed: {names:?}");
+	// Each database's own session lists the same databases and says which it is in. (Other tests make and drop
+	// databases beside this one, so the lists are compared for these two only.)
+	let there = sessions.session(Some(&alt.name)).expect("log in").list_databases().expect("the listing");
+	assert_eq!(there.current, alt.name);
+	let names: Vec<&str> = there.databases.iter().map(|d| d.name.as_str()).collect();
+	assert!(names.contains(&alt.home.as_str()) && names.contains(&alt.name.as_str()), "{names:?}");
+	// A catalog is of one database.
+	let cat = sessions.session(None).expect("log in").load_catalog(None, &Scope::user()).expect("catalog");
+	assert_eq!(cat.database.as_deref(), Some(alt.home.as_str()));
 }
 
 #[test]
@@ -155,9 +157,12 @@ fn the_catalog_lists_every_database_and_says_which_it_is_in() {
 fn another_databases_catalog_holds_its_tables_and_not_the_first_ones() {
 	let alt = Alt::new("cat");
 	let mut sessions = Sessions::new(alt.remote(true));
-	let first = sessions.session(None).expect("first").load_catalog(None, false).expect("catalog");
-	let second =
-		sessions.session(Some(&alt.name)).expect("second").load_catalog(Some(&alt.name), false).expect("catalog");
+	let first = sessions.session(None).expect("first").load_catalog(None, &Scope::user()).expect("catalog");
+	let second = sessions
+		.session(Some(&alt.name))
+		.expect("second")
+		.load_catalog(Some(&alt.name), &Scope::user())
+		.expect("catalog");
 	assert_eq!(relation_names(&first), [alt.home_marker.as_str()], "the first database's tables, and only those");
 	assert_eq!(relation_names(&second), [alt.marker.as_str()], "the second database's tables, and only those");
 	let cols: Vec<_> = second.schemas[0].relations[0].columns.iter().map(|c| (c.name.as_str(), c.pk)).collect();

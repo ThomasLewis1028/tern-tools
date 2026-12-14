@@ -31,7 +31,7 @@ use super::{
 	Canceller, ColumnMeta, Completed, DbError, Driver, Edited, ErrorInfo, ErrorKind, ExportDone, Follow, Message, Page,
 	Progress, Request, Shape, Sink, SourceTable, Target,
 };
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, DatabaseList, SchemaName, Scope};
 use crate::config::{Connection, Encrypt};
 use crate::dialect::Dialect;
 use crate::edit::{RowData, TableInfo};
@@ -669,12 +669,25 @@ impl Driver for MssqlDriver {
 		Ok(done)
 	}
 
-	fn load_catalog(&mut self, database: Option<&str>, include_system: bool) -> Result<Catalog, DbError> {
+	fn load_catalog(&mut self, database: Option<&str>, scope: &Scope) -> Result<Catalog, DbError> {
 		if let Some(db) = database.filter(|d| !d.is_empty()) {
 			self.use_database(db)?;
 		}
 		let Self { rt, client, database, .. } = self;
-		rt.block_on(catalog::load(client, database, include_system))
+		rt.block_on(catalog::load(client, database, scope))
+	}
+
+	fn list_databases(&mut self) -> Result<DatabaseList, DbError> {
+		let Self { rt, client, database, .. } = self;
+		rt.block_on(catalog::list_databases(client, database))
+	}
+
+	fn list_schemas(&mut self, database: Option<&str>) -> Result<Vec<SchemaName>, DbError> {
+		if let Some(db) = database.filter(|d| !d.is_empty()) {
+			self.use_database(db)?;
+		}
+		let Self { rt, client, .. } = self;
+		rt.block_on(catalog::list_schemas(client))
 	}
 
 	fn use_database(&mut self, database: &str) -> Result<(), DbError> {
@@ -781,7 +794,8 @@ impl MssqlDriver {
 }
 
 /// The statement that lists the databases a login can use, in the connection's database (`master` for the whole
-/// server). `include_system` adds `master`, `tempdb`, `model` and `msdb`; `require_online` keeps only `state = 0`.
+/// server): their names, and whether each is one of the engine's own. `include_system` adds `master`, `tempdb`,
+/// `model` and `msdb`; `require_online` keeps only `state = 0`.
 ///
 /// On Azure SQL Database (`EngineEdition` 5) `HAS_DBACCESS` answers NULL, neither 1 nor 0, for every other database
 /// when asked from `master`, so a plain `= 1` hides them all. There NULL means unknown and the row stays: a login that
@@ -792,7 +806,8 @@ pub(crate) fn databases_sql(include_system: bool, require_online: bool) -> Strin
 	let online = if require_online { format!("(state = 0 OR {azure}) AND ") } else { String::new() };
 	let sys = u8::from(include_system);
 	format!(
-		"SELECT CAST(name AS nvarchar(128)) FROM sys.databases \
+		"SELECT CAST(name AS nvarchar(128)), CAST(CASE WHEN database_id <= 4 THEN 1 ELSE 0 END AS int) \
+		 FROM sys.databases \
 		 WHERE {online}(HAS_DBACCESS(name) = 1 OR (HAS_DBACCESS(name) IS NULL AND {azure})) \
 		 AND ({sys} = 1 OR database_id > 4) ORDER BY name"
 	)

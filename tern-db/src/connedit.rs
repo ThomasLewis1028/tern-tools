@@ -7,9 +7,9 @@
 
 use std::path::Path;
 
-use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value, value};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, Value, value};
 
-use crate::config::{self, Connection, SslMode};
+use crate::config::{self, Connection, SslMode, Visibility};
 
 /// Why an edit was not made.
 #[derive(Debug, thiserror::Error)]
@@ -54,6 +54,16 @@ pub fn replace(path: &Path, old: &str, c: &Connection) -> Result<(), EditError> 
 	}
 	let table = blocks_mut(&mut doc)?.get_mut(at).ok_or_else(|| EditError::Missing(old.to_owned()))?;
 	fill(table, c);
+	save(path, &doc)
+}
+
+/// Sets which databases and schemas the connection called `name` shows (DEC-044): its `databases` list and its
+/// `[connection.schemas]` table change; everything else in the block and the file, comments and order included, stays.
+pub fn set_visibility(path: &Path, name: &str, v: &Visibility) -> Result<(), EditError> {
+	let (mut doc, _) = load(path)?;
+	let at = find(&doc, name).ok_or_else(|| EditError::Missing(name.to_owned()))?;
+	let table = blocks_mut(&mut doc)?.get_mut(at).ok_or_else(|| EditError::Missing(name.to_owned()))?;
+	fill_visibility(table, v);
 	save(path, &doc)
 }
 
@@ -219,6 +229,47 @@ fn fill(table: &mut Table, c: &Connection) {
 	);
 	set(table, "trust_server_certificate", c.trust_server_certificate.filter(|t| mssql && *t).map(Value::from));
 	set(table, "token_command", c.token_command.as_deref().filter(|_| mssql).map(Value::from));
+	fill_visibility(table, &c.visibility);
+}
+
+/// `databases = [...]` and the `[connection.schemas]` table. A list that already says the same is left as written.
+fn fill_visibility(table: &mut Table, v: &Visibility) {
+	set_list(table, "databases", v.databases.as_deref());
+	if v.schemas.is_empty() {
+		table.remove("schemas");
+		return;
+	}
+	if !table.get("schemas").is_some_and(Item::is_table) {
+		let mut sub = Table::new();
+		sub.set_implicit(false);
+		table.insert("schemas", Item::Table(sub));
+	}
+	let Some(sub) = table.get_mut("schemas").and_then(Item::as_table_mut) else { return };
+	let stale: Vec<String> = sub.iter().map(|(k, _)| k.to_owned()).filter(|k| !v.schemas.contains_key(k)).collect();
+	for k in stale {
+		sub.remove(&k);
+	}
+	for (db, list) in &v.schemas {
+		set_list(sub, db, Some(list));
+	}
+}
+
+/// Sets `key` to an array of strings keeping the old value's comment, leaves it alone when it already holds exactly
+/// these, and removes it for `None`.
+fn set_list(table: &mut Table, key: &str, list: Option<&[String]>) {
+	let Some(list) = list else {
+		table.remove(key);
+		return;
+	};
+	let old = table.get(key).and_then(Item::as_array);
+	if old.is_some_and(|a| a.len() == list.len() && a.iter().zip(list).all(|(v, n)| v.as_str() == Some(n.as_str()))) {
+		return;
+	}
+	let mut array: Array = list.iter().map(String::as_str).collect();
+	if let Some(old) = old {
+		*array.decor_mut() = old.decor().clone();
+	}
+	table.insert(key, Item::Value(Value::Array(array)));
 }
 
 /// Sets `key` to `new` keeping the old value's comment, or removes it for `None`.
@@ -284,6 +335,7 @@ mod tests {
 			encrypt: None,
 			trust_server_certificate: None,
 			token_command: None,
+			visibility: Visibility::default(),
 		}
 	}
 
@@ -442,5 +494,60 @@ mod tests {
 			"{text}"
 		);
 		assert_eq!(config::load(&t.file()).unwrap()[0], c);
+	}
+
+	#[test]
+	fn the_chosen_databases_and_schemas_are_written_beside_the_comments_and_removed_when_everything_shows_again() {
+		let d = Dir::new("visibility");
+		let f = d.file();
+		std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+		std::fs::write(&f, HAND).unwrap();
+		let mut v = Visibility {
+			databases: Some(vec!["CRM".to_owned(), "Auction online".to_owned()]),
+			..Visibility::default()
+		};
+		v.schemas.insert("CRM".to_owned(), vec!["dbo".to_owned()]);
+		v.schemas.insert("Auction online".to_owned(), vec!["sales".to_owned(), "dbo".to_owned()]);
+		set_visibility(&f, "klods (ds1)", &v).unwrap();
+		let text = std::fs::read_to_string(&f).unwrap();
+		for kept in [
+			"# Thomas's databases",
+			"# the klods one, on ds1",
+			"name = \"klods (ds1)\"   # keep this name",
+			"port = 5105 # published by docker",
+			"# the other",
+			"name='other'",
+		] {
+			assert!(text.contains(kept), "{kept}: {text}");
+		}
+		assert!(text.contains("databases = [\"CRM\", \"Auction online\"]"), "{text}");
+		assert!(text.contains("[connection.schemas]\n"), "{text}");
+		assert!(
+			text.contains("CRM = [\"dbo\"]") && text.contains("\"Auction online\" = [\"sales\", \"dbo\"]"),
+			"{text}"
+		);
+		let loaded = config::load(&f).unwrap();
+		assert_eq!(loaded[0].visibility, v);
+		assert!(loaded[1].visibility.is_default(), "the other block is untouched");
+		// Writing the same thing again changes nothing; clearing it takes both keys away.
+		let before = text.clone();
+		set_visibility(&f, "klods (ds1)", &v).unwrap();
+		assert_eq!(std::fs::read_to_string(&f).unwrap(), before);
+		set_visibility(&f, "klods (ds1)", &Visibility::default()).unwrap();
+		let cleared = std::fs::read_to_string(&f).unwrap();
+		assert_eq!(cleared, HAND, "no trace is left");
+	}
+
+	#[test]
+	fn editing_a_connection_in_the_form_keeps_what_it_shows() {
+		let d = Dir::new("visibility-form");
+		let f = d.file();
+		let mut c = conn("qm");
+		c.visibility.databases = Some(vec!["a".to_owned()]);
+		c.visibility.schemas.insert("a".to_owned(), vec!["s".to_owned()]);
+		append(&f, &c).unwrap();
+		c.user = "other".to_owned();
+		replace(&f, "qm", &c).unwrap();
+		assert_eq!(config::load(&f).unwrap()[0], c);
 	}
 }

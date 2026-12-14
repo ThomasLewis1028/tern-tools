@@ -119,6 +119,48 @@ pub enum SslMode {
 	Require,
 }
 
+/// Which databases and schemas of a server the sidebar shows and reads (DEC-044). Nothing is ever hidden on the server;
+/// a hidden one is simply never queried.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Visibility {
+	/// `databases = [..]`: exactly these databases. `None`: every database but the engine's own (`master`, `tempdb`…).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub databases: Option<Vec<String>>,
+	/// `[connection.schemas]`: per database, exactly these schemas. A database without an entry shows every schema but
+	/// the engine's own.
+	#[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+	pub schemas: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl Visibility {
+	/// Whether nothing was chosen: every database and schema shows (the engine's own behind the "System" toggle).
+	pub fn is_default(&self) -> bool {
+		self.databases.is_none() && self.schemas.is_empty()
+	}
+
+	/// The databases of `all` (a server's, in its order) that show: the chosen ones, or every one that is not the
+	/// engine's own, or is when `system` is on.
+	pub fn databases_shown<'a>(&self, all: &'a [crate::catalog::DatabaseName], system: bool) -> Vec<&'a str> {
+		all.iter()
+			.filter(|d| match &self.databases {
+				Some(chosen) => chosen.contains(&d.name),
+				None => system || !d.system,
+			})
+			.map(|d| d.name.as_str())
+			.collect()
+	}
+
+	/// Whether database `name` shows.
+	pub fn shows_database(&self, all: &[crate::catalog::DatabaseName], system: bool, name: &str) -> bool {
+		self.databases_shown(all, system).contains(&name)
+	}
+
+	/// The schemas chosen for `database`, or `None` for every one that is not the engine's own.
+	pub fn schemas_of(&self, database: &str) -> Option<&[String]> {
+		self.schemas.get(database).map(Vec::as_slice)
+	}
+}
+
 /// One validated connection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Connection {
@@ -159,6 +201,9 @@ pub struct Connection {
 	/// SQL Server with `auth = "entra"`: the command that prints the access token; `None` is [`default_token_command`].
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub token_command: Option<String>,
+	/// The databases and schemas the sidebar shows (DEC-044).
+	#[serde(flatten)]
+	pub visibility: Visibility,
 }
 
 /// A configuration problem, worded for a person.
@@ -287,7 +332,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Vec<Connection>, ConfigError> {
 	Ok(out)
 }
 
-const FIELDS: [&str; 15] = [
+const FIELDS: [&str; 17] = [
 	"name",
 	"kind",
 	"ssh",
@@ -303,6 +348,8 @@ const FIELDS: [&str; 15] = [
 	"encrypt",
 	"trust_server_certificate",
 	"token_command",
+	"databases",
+	"schemas",
 ];
 
 /// The fields only a SQL Server connection has.
@@ -495,6 +542,7 @@ fn validate(t: &toml::Table, what: &str, path: &Path) -> Result<Connection, Conf
 			));
 		}
 	}
+	let visibility = Visibility { databases: name_list(t, "databases", &err)?, schemas: schema_lists(t, &err)? };
 	Ok(Connection {
 		name,
 		kind,
@@ -511,7 +559,68 @@ fn validate(t: &toml::Table, what: &str, path: &Path) -> Result<Connection, Conf
 		encrypt,
 		trust_server_certificate,
 		token_command,
+		visibility,
 	})
+}
+
+/// `field = ["a", "b"]`: names that are not empty, each once, in the order written. `None` when the key is absent.
+fn name_list(
+	t: &toml::Table,
+	field: &str,
+	err: &dyn Fn(&str, String) -> ConfigError,
+) -> Result<Option<Vec<String>>, ConfigError> {
+	match t.get(field) {
+		None => Ok(None),
+		Some(toml::Value::Array(a)) => names(a, field, "", err).map(Some),
+		Some(other) => Err(err(field, format!("must be an array of names, not {}", other.type_str()))),
+	}
+}
+
+/// `[connection.schemas]`: a table of `database = ["schema", …]`.
+fn schema_lists(
+	t: &toml::Table,
+	err: &dyn Fn(&str, String) -> ConfigError,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, ConfigError> {
+	let mut out = std::collections::BTreeMap::new();
+	match t.get("schemas") {
+		None => {}
+		Some(toml::Value::Table(m)) => {
+			for (db, v) in m {
+				let toml::Value::Array(a) = v else {
+					return Err(err(
+						"schemas",
+						format!("{db:?} must be an array of schema names, not {}", v.type_str()),
+					));
+				};
+				out.insert(db.clone(), names(a, "schemas", &format!("{db:?}: "), err)?);
+			}
+		}
+		Some(other) => {
+			return Err(err(
+				"schemas",
+				format!("must be a table of database = [schema names], not {}", other.type_str()),
+			));
+		}
+	}
+	Ok(out)
+}
+
+fn names(
+	a: &[toml::Value],
+	field: &str,
+	of: &str,
+	err: &dyn Fn(&str, String) -> ConfigError,
+) -> Result<Vec<String>, ConfigError> {
+	let mut out: Vec<String> = Vec::new();
+	for (i, v) in a.iter().enumerate() {
+		let Some(name) = v.as_str().filter(|n| !n.trim().is_empty() && !n.chars().any(char::is_control)) else {
+			return Err(err(field, format!("{of}entry {} must be a name: a string that is not empty", i + 1)));
+		};
+		if !out.iter().any(|n| n == name) {
+			out.push(name.to_owned());
+		}
+	}
+	Ok(out)
 }
 
 /// Whether `s` can be a Docker or Podman container name (the rules of the engines, and safe to put in a command).
@@ -704,5 +813,61 @@ user = "klods"
 		let pg = parse_str("[[connection]]\nname='a'\ndatabase='d'\nuser='u'\nencrypt='on'").unwrap_err();
 		assert!(pg.contains("field `encrypt`") && pg.contains("mssql"), "{pg}");
 		assert!(is_azure_host("X.Database.Windows.Net") && !is_azure_host("db.corp"));
+	}
+
+	#[test]
+	fn the_databases_and_schemas_to_show_are_read_and_their_mistakes_name_the_field() {
+		let ok = parse_str(
+			"[[connection]]\nname='a'\nkind='mssql'\nhost='h'\nuser='u'\ndatabases = ['CRM', 'Accounting', 'CRM']\n\n[connection.schemas]\nCRM = ['dbo']\n'Auction online' = ['sales', 'dbo']\n",
+		)
+		.unwrap();
+		let v = &ok[0].visibility;
+		assert_eq!(
+			v.databases.as_deref(),
+			Some(&["CRM".to_owned(), "Accounting".to_owned()][..]),
+			"each once, in order"
+		);
+		assert_eq!(v.schemas_of("Auction online"), Some(&["sales".to_owned(), "dbo".to_owned()][..]));
+		assert_eq!(v.schemas_of("Accounting"), None, "no entry: every schema but the engine's own");
+		assert!(!v.is_default());
+		// Absent means every database but the engine's own.
+		let plain = parse_str(GOOD).unwrap();
+		assert!(plain[0].visibility.is_default() && plain[0].visibility.databases.is_none());
+		// An empty list is a choice too: nothing shows.
+		let none = parse_str("[[connection]]\nname='a'\ndatabase='d'\nuser='u'\ndatabases = []").unwrap();
+		assert_eq!(none[0].visibility.databases, Some(Vec::new()));
+		// PostgreSQL has them too.
+		assert!(parse_str("[[connection]]\nname='a'\ndatabase='d'\nuser='u'\ndatabases=['d']").is_ok());
+		let e =
+			|extra: &str| parse_str(&format!("[[connection]]\nname='a'\ndatabase='d'\nuser='u'\n{extra}")).unwrap_err();
+		assert!(e("databases = 'CRM'").contains("field `databases`"), "{}", e("databases = 'CRM'"));
+		assert!(
+			e("databases = ['a', '']").contains("field `databases`") && e("databases = ['a', '']").contains("entry 2")
+		);
+		assert!(e("databases = [1]").contains("field `databases`"));
+		assert!(e("schemas = ['dbo']").contains("field `schemas`"));
+		let bad = e("[connection.schemas]\nCRM = 'dbo'");
+		assert!(bad.contains("field `schemas`") && bad.contains("\"CRM\""), "{bad}");
+		let bad = e("[connection.schemas]\nCRM = ['dbo', ' ']");
+		assert!(bad.contains("field `schemas`") && bad.contains("entry 2"), "{bad}");
+	}
+
+	#[test]
+	fn the_choice_picks_databases_in_the_servers_order_and_the_engines_own_only_when_named_or_asked_for() {
+		use crate::catalog::DatabaseName;
+		let all = |names: &[(&str, bool)]| -> Vec<DatabaseName> {
+			names.iter().map(|(n, s)| DatabaseName { name: (*n).to_owned(), system: *s }).collect()
+		};
+		let server = all(&[("master", true), ("tempdb", true), ("Accounting", false), ("CRM", false)]);
+		let mut v = Visibility::default();
+		assert_eq!(v.databases_shown(&server, false), ["Accounting", "CRM"]);
+		assert_eq!(v.databases_shown(&server, true), ["master", "tempdb", "Accounting", "CRM"], "the System toggle");
+		v.databases = Some(vec!["CRM".to_owned(), "master".to_owned(), "Gone".to_owned()]);
+		assert_eq!(
+			v.databases_shown(&server, false),
+			["master", "CRM"],
+			"server order; a name the server lost is not shown"
+		);
+		assert!(v.shows_database(&server, false, "master") && !v.shows_database(&server, false, "Accounting"));
 	}
 }

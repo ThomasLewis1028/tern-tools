@@ -7,27 +7,35 @@ use std::time::Duration;
 
 use tern_sdk::Waker;
 
+use crate::catalog::{Catalog, DatabaseList, SchemaName, Scope};
 use crate::driver::{DbError, ErrorKind, Remote, Sessions};
 use crate::worker::Event;
 
 /// What the UI asks of the catalog thread.
 #[derive(Clone, Debug)]
 pub enum MetaCommand {
-	/// Read the catalog again.
+	/// Read the catalog again: the schemas `scope` names, and nothing else.
 	Refresh {
-		/// Include the engine's own schemas.
-		system: bool,
+		/// What to cover.
+		scope: Scope,
 		/// The database; `None` is the connection's own.
 		database: Option<String>,
+	},
+	/// List the databases of the server (and which one the session is in). No catalog is read.
+	Databases,
+	/// List the schemas of a database (the picker). Nothing inside them is read.
+	Schemas {
+		/// The database.
+		database: String,
 	},
 }
 
 /// How long the catalog thread keeps a server session after the last load or refresh that used it (DEC-041).
 pub const IDLE: Duration = Duration::from_secs(30);
 
-/// Starts the catalog thread. It reads the catalog once at once (without system schemas), then on each
-/// refresh. It holds a server session only while it has work and for [`IDLE`] after, each database's on its own: the
-/// next refresh connects again. Dropping the returned sender ends it.
+/// Starts the catalog thread. It lists the server's databases at once and does nothing else until asked: which catalogs
+/// to read depends on what the person chose to show (DEC-044). It holds a server session only while it has work and for
+/// [`IDLE`] after, each database's on its own: the next command connects again. Dropping the returned sender ends it.
 pub fn spawn(remote: Remote, events: Sender<Event>, waker: Option<Waker>) -> Sender<MetaCommand> {
 	spawn_with(remote, events, waker, IDLE)
 }
@@ -35,7 +43,7 @@ pub fn spawn(remote: Remote, events: Sender<Event>, waker: Option<Waker>) -> Sen
 /// [`spawn`] with another idle time (the tests use a short one).
 pub fn spawn_with(remote: Remote, events: Sender<Event>, waker: Option<Waker>, idle: Duration) -> Sender<MetaCommand> {
 	let (tx, rx) = channel();
-	let _ = tx.send(MetaCommand::Refresh { system: false, database: None });
+	let _ = tx.send(MetaCommand::Databases);
 	std::thread::Builder::new()
 		.name("catalog".to_owned())
 		.spawn(move || serve(remote, &rx, &events, waker.as_ref(), idle))
@@ -76,35 +84,73 @@ fn serve(
 				Err(_) => return,
 			}
 		};
-		// Several refreshes may have queued up: each database is read once, with the latest wish for system objects.
-		let mut wanted: Vec<Option<String>> = Vec::new();
-		let (mut system, mut queue) = (false, vec![first]);
+		// Several commands may have queued up: each is answered once, the catalog of a database with the latest scope
+		// asked for it.
+		let mut queue = vec![first];
 		while let Ok(c) = commands.try_recv() {
 			queue.push(c);
 		}
-		for MetaCommand::Refresh { system: s, database } in queue {
-			system = s;
-			if !wanted.contains(&database) {
-				wanted.push(database);
+		let mut refresh: Vec<(Option<String>, Scope)> = Vec::new();
+		let (mut databases, mut schemas) = (false, Vec::<String>::new());
+		for c in queue {
+			match c {
+				MetaCommand::Refresh { scope, database } => match refresh.iter_mut().find(|(d, _)| *d == database) {
+					Some(slot) => slot.1 = scope,
+					None => refresh.push((database, scope)),
+				},
+				MetaCommand::Databases => databases = true,
+				MetaCommand::Schemas { database } => {
+					if !schemas.contains(&database) {
+						schemas.push(database);
+					}
+				}
 			}
 		}
-		for database in wanted {
-			let result = load(&mut sessions, database.as_deref(), system);
+		if databases {
+			let result = list_databases(&mut sessions);
+			if !send(Event::Databases(result)) {
+				return;
+			}
+		}
+		for (database, scope) in refresh {
+			let result = load(&mut sessions, database.as_deref(), &scope);
 			if !send(Event::Catalog(database, result)) {
+				return;
+			}
+		}
+		for database in schemas {
+			let result = list_schemas(&mut sessions, &database);
+			if !send(Event::Schemas(database, result)) {
 				return;
 			}
 		}
 	}
 }
 
-/// Reads the catalog of `database` on its session, connecting first (or again, once, when the connection has gone
-/// away).
-fn load(sessions: &mut Sessions, database: Option<&str>, system: bool) -> Result<crate::catalog::Catalog, DbError> {
+/// Runs `f` on the session of `database` (the connection's own for `None`), logging in first, or again once when the
+/// connection has gone away.
+fn on_session<T>(
+	sessions: &mut Sessions,
+	database: Option<&str>,
+	f: impl Fn(&mut dyn crate::driver::Driver) -> Result<T, DbError>,
+) -> Result<T, DbError> {
 	for attempt in 0..2 {
-		match sessions.session(database)?.load_catalog(database, system) {
+		match f(sessions.session(database)?) {
 			Err(e) if e.kind == ErrorKind::Connection && attempt == 0 => sessions.lose(database),
 			other => return other,
 		}
 	}
 	Err(DbError::connection("the catalog connection keeps failing"))
+}
+
+fn load(sessions: &mut Sessions, database: Option<&str>, scope: &Scope) -> Result<Catalog, DbError> {
+	on_session(sessions, database, |d| d.load_catalog(database, scope))
+}
+
+fn list_databases(sessions: &mut Sessions) -> Result<DatabaseList, DbError> {
+	on_session(sessions, None, |d| d.list_databases())
+}
+
+fn list_schemas(sessions: &mut Sessions, database: &str) -> Result<Vec<SchemaName>, DbError> {
+	on_session(sessions, Some(database), |d| d.list_schemas(Some(database)))
 }

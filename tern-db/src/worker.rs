@@ -68,6 +68,8 @@ pub enum TunnelState {
 }
 
 /// What the worker reports.
+// A message in a channel, built once and moved once: boxing the catalog would only add a copy of every field.
+#[allow(clippy::large_enum_variant)]
 pub enum Event {
 	/// A tunnel was started; the handle watches it.
 	TunnelWatch(Watch),
@@ -82,6 +84,10 @@ pub enum Event {
 	},
 	/// Something worth showing that is not an error of the statement.
 	Notice(String),
+	/// The server's databases and the one the session is in, read without any catalog (DEC-044).
+	Databases(Result<crate::catalog::DatabaseList, DbError>),
+	/// The schemas of a database, listed for the picker.
+	Schemas(String, Result<Vec<crate::catalog::SchemaName>, DbError>),
 	/// The password the person asked to remember could not be stored in the keyring; the connection works, and the
 	/// next one will ask again. The reason, for the connection's card.
 	KeyringFailed(String),

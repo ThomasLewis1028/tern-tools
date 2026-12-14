@@ -19,7 +19,7 @@ use tern_sdk::wire::feature;
 use tern_sdk::{Font, Input, Key, Options, Surface, SurfaceOptions, Waker, spans};
 
 use crate::app::{Msg as Wire, alt, chord, edit_keys};
-use crate::config::{self, Auth, Connection, Encrypt, Kind, SslMode};
+use crate::config::{self, Auth, Connection, Encrypt, Kind, SslMode, Visibility};
 use crate::connedit;
 use crate::discover::{self, Discovery, Exec};
 use crate::discover_mssql;
@@ -38,6 +38,9 @@ pub enum Start {
 	/// The form for the connection of this name, which opens from the list too.
 	Edit(String),
 }
+
+/// The key of the overlay when the screen is drawn over the window.
+pub const OVERLAY_KEY: &str = "conn";
 
 /// The "Where" select's values that are not an ssh alias.
 const WHERE_LOCAL: &str = "@local";
@@ -79,6 +82,29 @@ impl FormField {
 		Self::TokenCommand,
 	];
 
+	/// What the form calls the field.
+	const fn label(self) -> &'static str {
+		match self {
+			Self::Host => "Host",
+			Self::Name => "Name",
+			Self::Port => "Port",
+			Self::Database => "Database",
+			Self::User => "User",
+			Self::Container => "Container",
+			Self::Password => "Password",
+			Self::Instance => "Instance",
+			Self::TokenCommand => "Token command",
+		}
+	}
+
+	/// The name of the field in `connections.toml`, which the configuration's errors use; `None` for the password.
+	const fn config_field(self) -> Option<&'static str> {
+		match self {
+			Self::Password => None,
+			other => Some(other.key()),
+		}
+	}
+
 	const fn key(self) -> &'static str {
 		match self {
 			Self::Host => "host",
@@ -93,12 +119,13 @@ impl FormField {
 		}
 	}
 
-	/// The id of the input in the page: `main` › `body` › `left` › `f_<key>` › `in`; the password is in the test card.
-	fn id(self) -> String {
+	/// The id of the input in the page: `<root>` › `form` › `f_<key>` › `in`; the password is in the test card. The root
+	/// is `main` on the screen of its own and `layer.conn` when the form is an overlay of the window.
+	fn id(self, root: &str) -> String {
 		if self == Self::Password {
-			"main.body.right.test.f_password.in".to_owned()
+			format!("{root}.form.test.f_password.in")
 		} else {
-			format!("main.body.left.f_{}.in", self.key())
+			format!("{root}.form.f_{}.in", self.key())
 		}
 	}
 }
@@ -131,6 +158,8 @@ pub enum Msg {
 	ReadOnly(bool),
 	/// Remember the password in the keyring.
 	Remember(bool),
+	/// Fold or unfold "More options".
+	More,
 	/// Ask the host what it has.
 	Discover,
 	/// A click on a found server (`….3`).
@@ -270,8 +299,11 @@ struct Form {
 	attempted: bool,
 	/// The save's own failure ("there is already a connection named…").
 	error: Option<String>,
-	/// A field the validation named, with its message.
-	bad: Option<(Option<String>, String)>,
+	/// "More options" is unfolded.
+	more: bool,
+	/// Which databases and schemas the connection shows: not part of the form, kept as it was so that editing the
+	/// connection does not lose the choice (DEC-044).
+	visibility: Visibility,
 	/// Counts changes to what a result is about; a result for an older count is dropped.
 	generation: u64,
 }
@@ -307,7 +339,8 @@ impl Form {
 			focus: FormField::Name,
 			attempted: false,
 			error: None,
-			bad: None,
+			more: false,
+			visibility: Visibility::default(),
 			generation: 0,
 		}
 	}
@@ -335,6 +368,17 @@ impl Form {
 		f.encrypt = c.encrypt.unwrap_or(Encrypt::Required);
 		f.trust = c.trust_server_certificate.unwrap_or(false);
 		f.token_command = with(TextBuf::single_line(), c.token_command.as_deref().unwrap_or_default());
+		f.visibility = c.visibility.clone();
+		// What is not at its default is in plain sight: the person sees why the form is as it is.
+		f.more = c.container.is_some()
+			|| c.instance.is_some()
+			|| c.port != c.kind.default_port()
+			|| c.sslmode != SslMode::Prefer
+			|| c.encrypt.is_some_and(|e| e != Encrypt::Required)
+			|| c.trust_server_certificate == Some(true)
+			|| c.token_command.is_some()
+			|| (c.kind == Kind::Mssql && !c.database.is_empty())
+			|| (c.kind == Kind::Mssql && c.auth != Some(Auth::Sql) && !c.user.is_empty());
 		f
 	}
 
@@ -400,31 +444,81 @@ impl Form {
 		self.container.text().trim().is_empty()
 	}
 
-	/// The fields the keys visit with Tab, in order.
+	/// Whether the person must fill in `f` (and a SQL Server login's database and Entra's user need not be).
+	fn required(&self, f: FormField) -> bool {
+		match f {
+			FormField::Name => true,
+			FormField::Host => self.shows_host(),
+			FormField::Database => !self.mssql(),
+			FormField::User => !self.mssql() || self.auth == Auth::Sql,
+			_ => false,
+		}
+	}
+
+	/// Whether `f` is drawn under "More options".
+	fn in_more(&self, f: FormField) -> bool {
+		match f {
+			FormField::Port | FormField::Container | FormField::Instance | FormField::TokenCommand => true,
+			FormField::Database | FormField::User => self.mssql(),
+			FormField::Host | FormField::Name | FormField::Password => false,
+		}
+	}
+
+	/// The fields the keys visit with Tab, in order: the required ones, then those of "More options" when it is open.
 	fn tab_stops(&self) -> Vec<FormField> {
 		let mut v = Vec::new();
+		v.push(FormField::Name);
 		if self.shows_host() {
 			v.push(FormField::Host);
 		}
-		v.extend([FormField::Name, FormField::Port]);
-		if self.mssql() {
-			v.push(FormField::Instance);
-		}
-		v.push(FormField::Database);
-		if self.shows_user() {
+		if !self.mssql() {
+			v.extend([FormField::Database, FormField::User]);
+		} else if self.auth == Auth::Sql {
 			v.push(FormField::User);
 		}
-		if self.mssql() {
-			if self.auth == Auth::Entra {
-				v.push(FormField::TokenCommand);
+		if self.more {
+			v.push(FormField::Port);
+			if self.mssql() {
+				v.extend([FormField::Database, FormField::Instance]);
+				if self.auth == Auth::Windows {
+					v.push(FormField::User);
+				}
+				if self.auth == Auth::Entra {
+					v.push(FormField::TokenCommand);
+				}
+			} else {
+				v.push(FormField::Container);
 			}
-		} else {
-			v.push(FormField::Container);
 		}
 		if matches!(self.test, TestState::NeedPassword { .. }) {
 			v.push(FormField::Password);
 		}
 		v
+	}
+
+	/// What stops the form from being saved or tested, by field: first what is missing, else what the configuration's
+	/// rules refuse. `None` for the field means the message is about the form as a whole.
+	fn problems(&self) -> Vec<(Option<FormField>, String)> {
+		let empty = |f: FormField| self.text(f).trim().is_empty();
+		let missing: Vec<(Option<FormField>, String)> =
+			[FormField::Name, FormField::Host, FormField::Database, FormField::User]
+				.into_iter()
+				.filter(|f| self.required(*f) && empty(*f))
+				.filter(|f| *f != FormField::User || self.shows_user())
+				.map(|f| (Some(f), "required".to_owned()))
+				.collect();
+		if !missing.is_empty() {
+			return missing;
+		}
+		match self.to_connection() {
+			Ok(_) => Vec::new(),
+			Err((field, message)) => {
+				let at = field
+					.as_deref()
+					.and_then(|f| FormField::ALL.iter().copied().find(|ff| ff.config_field() == Some(f)));
+				vec![(at, message)]
+			}
+		}
 	}
 
 	/// The connection the form describes, or what is wrong with it.
@@ -436,12 +530,17 @@ impl Form {
 			Some(self.host.text().trim().to_owned()).filter(|h| !h.is_empty()).unwrap_or_else(|| "localhost".to_owned())
 		};
 		let port_text = self.port.text();
-		let port: u16 = port_text
-			.trim()
-			.parse::<u16>()
-			.ok()
-			.filter(|p| *p != 0)
-			.ok_or_else(|| (Some("port".to_owned()), "port must be a number from 1 to 65535".to_owned()))?;
+		// Empty is the engine's own port, which the field shows as its placeholder.
+		let port: u16 = if port_text.trim().is_empty() {
+			self.kind.default_port()
+		} else {
+			port_text
+				.trim()
+				.parse::<u16>()
+				.ok()
+				.filter(|p| *p != 0)
+				.ok_or_else(|| (Some("port".to_owned()), "port must be a number from 1 to 65535".to_owned()))?
+		};
 		let mssql = self.mssql();
 		let some = |b: &TextBuf| Some(b.text().trim().to_owned()).filter(|t| !t.is_empty());
 		let c = Connection {
@@ -460,6 +559,7 @@ impl Form {
 			encrypt: mssql.then_some(self.encrypt),
 			trust_server_certificate: mssql.then_some(self.trust),
 			token_command: if mssql && self.auth == Auth::Entra { some(&self.token_command) } else { None },
+			visibility: self.visibility.clone(),
 		};
 		connedit::check(&c)?;
 		Ok(c)
@@ -469,7 +569,6 @@ impl Form {
 	fn touched(&mut self) {
 		self.generation += 1;
 		self.test = TestState::Idle;
-		self.bad = None;
 		self.error = None;
 	}
 }
@@ -514,6 +613,13 @@ pub struct Ui {
 	pub quit: bool,
 	/// The person chose Open: show this connection next.
 	pub open_after: Option<String>,
+	/// Where the page's node ids start: `main` on the screen of its own, `layer.conn` as an overlay of the window.
+	root: String,
+	/// Shown as a popup over something else (a floated pane, or the window): there is nowhere to "open" a connection
+	/// to, so the Open buttons are left out.
+	popup: bool,
+	/// The file was changed by a save, a copy or a delete since the window last looked (see [`Ui::take_changed`]).
+	changed: bool,
 }
 
 impl Ui {
@@ -539,6 +645,9 @@ impl Ui {
 			focus: None,
 			quit: false,
 			open_after: None,
+			root: "main".to_owned(),
+			popup: false,
+			changed: false,
 		};
 		ui.reload();
 		match start {
@@ -547,6 +656,25 @@ impl Ui {
 			Start::Manage => {}
 		}
 		ui
+	}
+
+	/// The screen as an overlay of the window (DEC-046): its node ids are in the window's layer, and there is no Open (the
+	/// window is already open).
+	pub fn embedded(mut self) -> Self {
+		self.root = format!("layer.{OVERLAY_KEY}");
+		self.popup = true;
+		self
+	}
+
+	/// The screen as a popup of its own pane (a floated pane): no Open, because the pane is closed when it is done.
+	pub fn popup(mut self) -> Self {
+		self.popup = true;
+		self
+	}
+
+	/// Whether the connections file was written since this was last asked: the window reads it again at once.
+	pub fn take_changed(&mut self) -> bool {
+		std::mem::take(&mut self.changed)
 	}
 
 	/// Acts on what the screen's threads (discovery, tests) have reported.
@@ -559,7 +687,7 @@ impl Ui {
 	/// Where the keys go after the next render, as a node id (`None` inside: nowhere); asked once.
 	pub fn take_focus(&mut self) -> Option<Option<String>> {
 		self.focus.take().map(|f| match f {
-			FocusReq::Field(f) => Some(f.id()),
+			FocusReq::Field(f) => Some(f.id(&self.root)),
 			FocusReq::Blur => None,
 		})
 	}
@@ -658,6 +786,7 @@ impl Ui {
 			}
 			Msg::ReadOnly(on) => self.form.read_only = on,
 			Msg::Remember(on) => self.form.remember = on,
+			Msg::More => self.form.more = !self.form.more,
 			Msg::Discover => self.discover(),
 			Msg::Pick(item) => {
 				if let Some(i) = item.rsplit('.').next().and_then(|n| n.parse::<usize>().ok()) {
@@ -801,17 +930,9 @@ impl Ui {
 		if matches!(self.form.test, TestState::Running(_)) {
 			return;
 		}
-		self.form.attempted = true;
-		let conn = match self.form.to_connection() {
-			Ok(c) => c,
-			Err(e) => {
-				self.form.bad = Some(e);
-				return;
-			}
-		};
+		let Some(conn) = self.complete_form() else { return };
 		let typed = matches!(self.form.test, TestState::NeedPassword { .. }).then(|| self.form.password.text());
 		self.form.test = TestState::Running("Starting…".to_owned());
-		self.form.bad = None;
 		let generation = self.form.generation;
 		let (tx, waker) = (self.events.clone(), self.waker.clone());
 		std::thread::spawn(move || {
@@ -830,16 +951,28 @@ impl Ui {
 		});
 	}
 
-	fn save(&mut self) {
+	/// The connection the form describes, or `None` after marking what is missing or wrong on the form: the fields say so
+	/// next to themselves, "More options" opens when one of them is in it, and the keys go to the first.
+	fn complete_form(&mut self) -> Option<Connection> {
 		self.form.attempted = true;
-		self.form.error = None;
-		let conn = match self.form.to_connection() {
-			Ok(c) => c,
-			Err(e) => {
-				self.form.bad = Some(e);
-				return;
+		let problems = self.form.problems();
+		if let Some((at, _)) = problems.first() {
+			if problems.iter().any(|(f, _)| f.is_some_and(|f| self.form.in_more(f))) {
+				self.form.more = true;
 			}
-		};
+			if let Some(f) = at {
+				self.form.focus = *f;
+				self.form.zone = Zone::Fields;
+				self.focus = Some(FocusReq::Field(*f));
+			}
+			return None;
+		}
+		self.form.to_connection().ok()
+	}
+
+	fn save(&mut self) {
+		self.form.error = None;
+		let Some(conn) = self.complete_form() else { return };
 		let result = match self.form.editing.clone() {
 			Some(old) => connedit::replace(&self.path, &old, &conn),
 			None => connedit::append(&self.path, &conn),
@@ -847,6 +980,7 @@ impl Ui {
 		match result {
 			Ok(()) => {
 				self.reload();
+				self.changed = true;
 				self.sel = Some(conn.name.clone());
 				self.saved = Some(conn.name);
 				self.focus = Some(FocusReq::Blur);
@@ -860,6 +994,7 @@ impl Ui {
 		match connedit::duplicate(&self.path, &name) {
 			Ok(new) => {
 				self.reload();
+				self.changed = true;
 				self.sel = Some(new.clone());
 				self.notice = Some(format!("Copied {name} as {new}"));
 			}
@@ -873,6 +1008,7 @@ impl Ui {
 			Ok(()) => {
 				self.tests.remove(&name);
 				self.reload();
+				self.changed = true;
 				self.notice = Some(format!("Deleted {name}"));
 			}
 			Err(e) => self.notice = Some(e.to_string()),
@@ -1023,6 +1159,8 @@ impl Ui {
 			self.update(Msg::Save);
 		} else if alt(key, "t") {
 			self.update(Msg::Test);
+		} else if alt(key, "m") {
+			self.update(Msg::More);
 		} else if alt(key, "d") {
 			self.update(Msg::Discover);
 		} else if alt(key, "w") {
@@ -1094,41 +1232,123 @@ impl Ui {
 	pub fn view(&self) -> View<Wire> {
 		let main: Vec<Node<Wire>> = match self.screen {
 			Screen::List => vec![self.list_head().into(), self.list_body()],
-			Screen::Form => vec![self.form_head().into(), self.form_body()],
+			Screen::Form => vec![self.form_head().into(), self.form_content()],
 		};
 		let mut dock: Vec<Node<Wire>> = Vec::new();
 		if let Some(name) = &self.confirm_delete {
+			dock.push(self.delete_card(name));
+		}
+		if self.popup && self.screen == Screen::Form && self.saved.is_none() {
 			dock.push(
-				ui::card()
-					.key("confirm")
-					.tone("error")
-					.icon("trash")
-					.head(format!("Delete {name}?"))
-					.meta("its block is removed from connections.toml; your comments elsewhere stay")
-					.end(
-						ui::row()
-							.key("end")
-							.gap("sm")
-							.child(
-								ui::button("Cancel")
-									.key("no")
-									.variant("quiet")
-									.keys(["esc"])
-									.on_click(Msg::DeleteNo.into()),
-							)
-							.child(
-								ui::button("Delete")
-									.key("yes")
-									.variant("danger")
-									.keys(["enter"])
-									.on_click(Msg::DeleteYes.into()),
-							),
-					)
+				ui::row()
+					.key("popup")
+					.gap("md")
+					.align("center")
+					.justify("between")
+					.child(ui::text(self.overlay_hint()).key("hint").wrap("none").truncate("end").shrink(6.0))
+					.child(self.form_actions())
 					.into(),
 			);
+		} else {
+			dock.push(self.legend().into());
 		}
-		dock.push(self.legend().into());
 		View::new().main(main).dock(ui::col().key("dock").children(dock))
+	}
+
+	/// The screen as an overlay of the window's layer (DEC-046): modal, over the sidebar and the work area, closed by
+	/// Escape or Cancel. Both are the same card, wide enough for the list's columns and the form's fields.
+	pub fn overlay(&self) -> Node<Wire> {
+		let (head, meta, body, size, actions) = match self.screen {
+			Screen::List => (
+				"Database connections".to_owned(),
+				crate::export::shorten_home(&self.path),
+				self.list_body(),
+				"lg",
+				self.list_actions(),
+			),
+			Screen::Form => (
+				self.form_title(),
+				crate::export::shorten_home(&self.path),
+				self.form_content(),
+				"lg",
+				self.form_actions(),
+			),
+		};
+		let foot = ui::row()
+			.key("foot")
+			.gap("md")
+			.align("center")
+			.justify("between")
+			.child(ui::text(self.overlay_hint()).key("hint").wrap("none").truncate("end").shrink(6.0))
+			.child(actions);
+		let mut overlay = ui::overlay().key(OVERLAY_KEY).modal(true).size(size).head(head).meta(meta).icon("database");
+		// A saved form has Done and Add another in its card: nothing to put in a footer.
+		if !(self.screen == Screen::Form && self.saved.is_some()) {
+			overlay = overlay.foot(foot);
+		}
+		let mut overlay = overlay.child(body);
+		if let Some(name) = &self.confirm_delete {
+			overlay = overlay.child(self.delete_card(name));
+		}
+		overlay.into()
+	}
+
+	/// The keys worth naming beside the buttons of the overlay (the buttons carry their own).
+	fn overlay_hint(&self) -> Vec<ui::Span> {
+		let key = |k: &str| ui::span(k.to_owned()).style("key");
+		let muted = |t: &str| ui::span(t.to_owned()).style("muted");
+		match self.screen {
+			Screen::List => spans![
+				key("↑↓"),
+				muted(" choose  "),
+				key("a"),
+				muted(" add  "),
+				key("d"),
+				muted(" duplicate  "),
+				key("x"),
+				muted(" delete  "),
+				key("t"),
+				muted(" test")
+			],
+			Screen::Form if self.saved.is_some() => spans![],
+			Screen::Form if self.form.zone == Zone::Found => {
+				spans![
+					key("↑↓"),
+					muted(" choose  "),
+					key("enter"),
+					muted(" fill the form  "),
+					key("esc"),
+					muted(" fields")
+				]
+			}
+			Screen::Form => {
+				spans![key("tab"), muted(" next field  "), key("alt+m"), muted(" more  "), key("alt+t"), muted(" test")]
+			}
+		}
+	}
+
+	/// "Delete NAME?" with its two buttons.
+	fn delete_card(&self, name: &str) -> Node<Wire> {
+		ui::card()
+			.key("confirm")
+			.tone("error")
+			.icon("trash")
+			.head(format!("Delete {name}?"))
+			.meta("its block is removed from connections.toml; your comments elsewhere stay")
+			.end(
+				ui::row()
+					.key("end")
+					.gap("sm")
+					.child(ui::button("Cancel").key("no").variant("quiet").keys(["esc"]).on_click(Msg::DeleteNo.into()))
+					.child(
+						ui::button("Delete")
+							.key("yes")
+							.variant("danger")
+							.keys(["enter"])
+							.on_click(Msg::DeleteYes.into()),
+					),
+			)
+			.into()
 	}
 
 	fn legend(&self) -> ui::Row<Wire> {
@@ -1153,6 +1373,7 @@ impl Ui {
 				key("esc"),
 				muted(" quit")
 			],
+			Screen::Form if self.saved.is_some() && self.popup => spans![key("esc"), muted(" done")],
 			Screen::Form if self.saved.is_some() => {
 				spans![key("enter"), muted(" open now  "), key("esc"), muted(" done")]
 			}
@@ -1173,6 +1394,8 @@ impl Ui {
 				muted(" where  "),
 				key("alt+d"),
 				muted(" discover  "),
+				key("alt+m"),
+				muted(" more  "),
 				key("alt+t"),
 				muted(" test  "),
 				key("ctrl+s"),
@@ -1193,7 +1416,8 @@ impl Ui {
 
 	// ---- the list -----------------------------------------------------------------------------------------
 
-	fn list_head(&self) -> ui::Row<Wire> {
+	/// Edit, Duplicate, Delete, Test, Open and Add: the buttons of the list.
+	fn list_actions(&self) -> ui::Row<Wire> {
 		let have = self.sel.is_some();
 		let gate = |b: ui::Button<Wire>| if have { b } else { b.disabled("Choose a connection") };
 		let mut actions = ui::row().key("actions").gap("sm").align("center");
@@ -1201,16 +1425,21 @@ impl Ui {
 			.child(gate(ui::button("Edit").key("edit").keys(["enter"]).on_click(Msg::EditSel.into())))
 			.child(gate(ui::button("Duplicate").key("dup").keys(["d"]).on_click(Msg::Duplicate.into())))
 			.child(gate(ui::button("Delete").key("del").icon("trash").keys(["x"]).on_click(Msg::DeleteAsk.into())))
-			.child(gate(ui::button("Test").key("test").keys(["t"]).on_click(Msg::TestSel.into())))
-			.child(gate(ui::button("Open").key("open").keys(["o"]).on_click(Msg::OpenNow.into())))
-			.child(
-				ui::button("Add connection")
-					.key("add")
-					.icon("plus")
-					.variant("primary")
-					.keys(["a"])
-					.on_click(Msg::Add.into()),
-			);
+			.child(gate(ui::button("Test").key("test").keys(["t"]).on_click(Msg::TestSel.into())));
+		if !self.popup {
+			actions = actions.child(gate(ui::button("Open").key("open").keys(["o"]).on_click(Msg::OpenNow.into())));
+		}
+		actions.child(
+			ui::button("Add connection")
+				.key("add")
+				.icon("plus")
+				.variant("primary")
+				.keys(["a"])
+				.on_click(Msg::Add.into()),
+		)
+	}
+
+	fn list_head(&self) -> ui::Row<Wire> {
 		ui::row()
 			.key("head")
 			.justify("between")
@@ -1219,7 +1448,7 @@ impl Ui {
 				ui::span("Database connections").style("title"),
 				ui::span(format!("   {}", crate::export::shorten_home(&self.path))).style("muted")
 			]))
-			.child(actions)
+			.child(self.list_actions())
 	}
 
 	fn list_body(&self) -> Node<Wire> {
@@ -1282,11 +1511,15 @@ impl Ui {
 
 	// ---- the form -----------------------------------------------------------------------------------------
 
-	fn form_head(&self) -> ui::Row<Wire> {
-		let title = match &self.form.editing {
+	fn form_title(&self) -> String {
+		match &self.form.editing {
 			Some(n) => format!("Edit {n}"),
 			None => "Add a database connection".to_owned(),
-		};
+		}
+	}
+
+	/// Cancel and Save.
+	fn form_actions(&self) -> ui::Row<Wire> {
 		let mut actions = ui::row().key("actions").gap("sm").align("center");
 		if self.saved.is_none() {
 			actions = actions
@@ -1295,62 +1528,31 @@ impl Ui {
 					ui::button("Save").key("save").variant("primary").keys(["ctrl", "s"]).on_click(Msg::Save.into()),
 				);
 		}
-		ui::row()
-			.key("head")
-			.justify("between")
-			.align("center")
-			.child(ui::text(spans![
-				ui::span(title).style("title"),
-				ui::span(format!("   {}", crate::export::shorten_home(&self.path))).style("muted")
-			]))
-			.child(actions)
+		actions
 	}
 
-	fn form_body(&self) -> Node<Wire> {
+	fn form_head(&self) -> ui::Row<Wire> {
+		let head = ui::row().key("head").justify("between").align("center").child(ui::text(spans![
+			ui::span(self.form_title()).style("title"),
+			ui::span(format!("   {}", crate::export::shorten_home(&self.path))).style("muted")
+		]));
+		// In a small popup the buttons live in the dock, where scrolling the form does not take them away.
+		if self.popup { head } else { head.child(self.form_actions()) }
+	}
+
+	/// What the form asks for, top to bottom: the server type, what a connection of that type needs (marked `*`), whether
+	/// it may write, "More options" folded (everything with a default), and the test. DEC-048.
+	fn form_content(&self) -> Node<Wire> {
 		let f = &self.form;
-		let mut body = ui::col().key("left").gap("md").grow(1.4).min(Bound::w(Extent::Ch(40.0)));
+		let mut col = ui::col().key("form").gap("md").max(Bound::w(Extent::Ch(96.0)));
 		if let Some(name) = &self.saved {
-			return ui::col()
-				.key("body")
-				.gap("md")
-				.child(
-					ui::card()
-						.key("saved")
-						.tone("success")
-						.icon("check")
-						.head(format!("Saved {name}"))
-						.meta(crate::export::shorten_home(&self.path))
-						.end(
-							ui::row()
-								.key("end")
-								.gap("sm")
-								.child(
-									ui::button("Done")
-										.key("done")
-										.variant("quiet")
-										.keys(["esc"])
-										.on_click(Msg::Cancel.into()),
-								)
-								.child(ui::button("Add another").key("another").on_click(Msg::AddAnother.into()))
-								.child(
-									ui::button("Open now")
-										.key("open")
-										.variant("primary")
-										.keys(["enter"])
-										.on_click(Msg::OpenNow.into()),
-								),
-						)
-						.child(
-							ui::text(spans![
-								ui::span("Open now replaces this screen with the connection.").style("muted")
-							])
-							.key("what"),
-						),
-				)
-				.into();
+			return col.child(self.saved_card(name)).into();
 		}
-		// Server type.
-		body = body.child(
+		let problems = if f.attempted { f.problems() } else { Vec::new() };
+		if !problems.is_empty() {
+			col = col.child(ui::text(spans![ui::span(problem_summary(&problems)).style("error")]).key("problems"));
+		}
+		col = col.child(
 			ui::field("Server type").key("f_kind").child(
 				ui::select()
 					.key("in")
@@ -1360,7 +1562,84 @@ impl Ui {
 					.on_change(|c| Msg::KindChange(c.value.as_str().unwrap_or("postgres").to_owned()).into()),
 			),
 		);
-		// Where.
+		col = col.child(
+			ui::text(spans![
+				ui::span("Required").style("strong"),
+				ui::span("   fields marked ").style("muted"),
+				ui::span("*").style("error"),
+				ui::span(" must be filled in").style("muted")
+			])
+			.key("required"),
+		);
+		col = col.child(self.field(FormField::Name, "Name", Some("how it is listed and opened"), &problems));
+		col = col.child(self.where_field());
+		if f.where_ != WHERE_DIRECT || f.mssql() {
+			col = col.child(self.discovery());
+		}
+		if f.shows_host() {
+			col = col.child(self.field(FormField::Host, "Host", self.field_hint(FormField::Host), &problems));
+		}
+		if f.mssql() {
+			col = col.child(self.login_field());
+		} else {
+			col = col.child(self.field(FormField::Database, "Database", None, &problems)).child(self.field(
+				FormField::User,
+				"User",
+				None,
+				&problems,
+			));
+		}
+		if f.mssql() && f.shows_user() && f.auth == Auth::Sql {
+			col = col.child(self.field(FormField::User, "User", Some("the SQL login"), &problems));
+		}
+		col = col.child(
+			ui::switch("Read-only")
+				.key("readonly")
+				.hint(if f.mssql() {
+					"SQL Server cannot enforce this: statements are read first and run in BEGIN TRAN … ROLLBACK. For real protection log in as a read-only user."
+				} else {
+					"Every statement runs in a READ ONLY transaction. Writes can be allowed per session later."
+				})
+				.on(f.read_only)
+				.on_change(|c| Msg::ReadOnly(c.value.as_bool().unwrap_or(true)).into()),
+		);
+		col = col.child(self.more_options(&problems));
+		if let Some(e) = &f.error {
+			col = col.child(ui::card().key("error").tone("error").icon("warn").head("Not saved").meta(e.clone()));
+		}
+		col.child(self.test_card()).into()
+	}
+
+	fn saved_card(&self, name: &str) -> ui::Card<Wire> {
+		let mut end = ui::row()
+			.key("end")
+			.gap("sm")
+			.child(ui::button("Done").key("done").variant("quiet").keys(["esc"]).on_click(Msg::Cancel.into()));
+		end = end.child(ui::button("Add another").key("another").on_click(Msg::AddAnother.into()));
+		if !self.popup {
+			end = end.child(
+				ui::button("Open now").key("open").variant("primary").keys(["enter"]).on_click(Msg::OpenNow.into()),
+			);
+		}
+		let mut card = ui::card()
+			.key("saved")
+			.tone("success")
+			.icon("check")
+			.head(format!("Saved {name}"))
+			.meta(crate::export::shorten_home(&self.path))
+			.end(end);
+		if !self.popup {
+			card = card.child(
+				ui::text(spans![ui::span("Open now replaces this screen with the connection.").style("muted")])
+					.key("what"),
+			);
+		}
+		card
+	}
+
+	/// "Where": the ssh host the database is reached through, this machine, or a typed host.
+	fn where_field(&self) -> Node<Wire> {
+		let f = &self.form;
 		let mut select = ui::select()
 			.key("in")
 			.value(f.where_.clone())
@@ -1374,162 +1653,213 @@ impl Ui {
 		select = select
 			.on_change(|c| Msg::WhereChange(c.value.as_str().unwrap_or_default().to_owned()).into())
 			.on_toggle(|o| Msg::WhereToggle(o).into());
-		body = body.child(
-			ui::field("Where")
-				.key("f_where")
-				.hint(if self.hosts.is_empty() {
-					"No Host aliases found in ~/.ssh/config".to_owned()
-				} else {
-					"The ssh host the database is reached through (from ~/.ssh/config), or this machine".to_owned()
-				})
-				.child(select),
-		);
-		// Discovery.
-		if f.where_ != WHERE_DIRECT || f.mssql() {
-			body = body.child(self.discovery());
-		}
-		// The fields.
-		if f.shows_host() {
-			body = body.child(self.field("host", "Host", self.field_hint(FormField::Host), None));
-		}
-		if f.mssql() {
-			return self.mssql_fields(body);
-		}
-		body = body
-			.child(self.field("name", "Name", Some("how it is listed and opened".to_owned()), Some("name")))
-			.child(self.field("port", "Port", None, Some("port")))
-			.child(self.field("database", "Database", None, Some("database")))
-			.child(self.field("user", "User", None, Some("user")))
-			.child(self.field(
-				"container",
-				"Container",
-				Some("only for a server with no published port: its address is looked up on the host at every connect".to_owned()),
-				Some("container"),
-			))
-			.child(
-				ui::switch("Read-only")
-					.key("readonly")
-					.hint("Every statement runs in a READ ONLY transaction. Writes can be allowed per session later.")
-					.on(f.read_only)
-					.on_change(|c| Msg::ReadOnly(c.value.as_bool().unwrap_or(true)).into()),
-			)
-			.child(
-				ui::field("TLS").key("f_ssl").child(
-					ui::select()
-						.key("in")
-						.value(match f.sslmode {
-							SslMode::Prefer => "prefer",
-							SslMode::Disable => "disable",
-							SslMode::Require => "require",
-						})
-						.option(SelectOption::new("prefer", "prefer"))
-						.option(SelectOption::new("disable", "disable"))
-						.option(SelectOption::new("require", "require"))
-						.on_change(|c| Msg::SslChange(c.value.as_str().unwrap_or("prefer").to_owned()).into()),
-				),
-			);
-		if let Some(e) = &f.error {
-			body = body.child(ui::card().key("error").tone("error").icon("warn").head("Not saved").meta(e.clone()));
-		}
-		let right = ui::col().key("right").gap("md").grow(1.0).min(Bound::w(Extent::Ch(40.0))).child(self.test_card());
-		ui::row().key("body").gap("lg").align("start").child(body).child(right).into()
-	}
-
-	/// The rest of the form for SQL Server: instance, login method, encryption.
-	fn mssql_fields(&self, mut body: ui::Col<Wire>) -> Node<Wire> {
-		let f = &self.form;
-		body = body
-			.child(self.field("name", "Name", Some("how it is listed and opened".to_owned()), Some("name")))
-			.child(self.field("port", "Port", Some("1433 unless the instance listens elsewhere".to_owned()), Some("port")))
-			.child(self.field(
-				"instance",
-				"Instance",
-				Some("a named instance (SQLEXPRESS): its port is looked up through SQL Browser, so the port stays 1433".to_owned()),
-				Some("instance"),
-			))
-			.child(self.field(
-				"database",
-				"Database",
-				Some("empty: the login's default database; the sidebar lists every database anyway".to_owned()),
-				Some("database"),
-			))
-			.child(
-				ui::field("Login").key("f_auth").child(
-					ui::select()
-						.key("in")
-						.value(f.auth.key())
-						.option(SelectOption::new("sql", "SQL login (user and password)"))
-						.option(SelectOption::new("windows", "Windows (SSPI, on Windows)"))
-						.option(SelectOption::new("entra", "Microsoft Entra (token from az)"))
-						.on_change(|c| Msg::AuthChange(c.value.as_str().unwrap_or("sql").to_owned()).into()),
-				),
-			);
-		if f.shows_user() {
-			let hint = if f.auth == Auth::Windows {
-				"DOMAIN\\user with a password; empty for the current Windows user"
+		ui::field(label_of("Where", true))
+			.key("f_where")
+			.hint(if self.hosts.is_empty() {
+				"No Host aliases found in ~/.ssh/config".to_owned()
 			} else {
-				"the SQL login"
-			};
-			body = body.child(self.field("user", "User", Some(hint.to_owned()), Some("user")));
-		}
-		if f.auth == Auth::Entra {
-			body = body.child(self.field(
-				"token_command",
-				"Token command",
-				Some(format!("prints an access token; empty: {}", config::default_token_command())),
-				Some("token_command"),
-			));
-		}
-		body = body
-			.child(
-				ui::field("Encryption").key("f_encrypt").child(
-					ui::select()
-						.key("in")
-						.value(f.encrypt.key())
-						.option(SelectOption::new("required", "required"))
-						.option(SelectOption::new("on", "on (when the server offers it)"))
-						.option(SelectOption::new("off", "off (login only; Azure refuses)"))
-						.on_change(|c| Msg::EncryptChange(c.value.as_str().unwrap_or("required").to_owned()).into()),
-				),
-			)
-			.child(
-				ui::switch("Trust the server certificate")
-					.key("trust")
-					.hint("Skips checking the certificate: for a server with a self-signed one")
-					.on(f.trust)
-					.on_change(|c| Msg::Trust(c.value.as_bool().unwrap_or(false)).into()),
-			)
-			.child(
-				ui::switch("Read-only")
-					.key("readonly")
-					.hint("SQL Server cannot enforce this: statements are read first and run in BEGIN TRAN … ROLLBACK. For real protection log in as a read-only user.")
-					.on(f.read_only)
-					.on_change(|c| Msg::ReadOnly(c.value.as_bool().unwrap_or(true)).into()),
-			);
-		if let Some(e) = &f.error {
-			body = body.child(ui::card().key("error").tone("error").icon("warn").head("Not saved").meta(e.clone()));
-		}
-		let right = ui::col().key("right").gap("md").grow(1.0).min(Bound::w(Extent::Ch(40.0))).child(self.test_card());
-		ui::row().key("body").gap("lg").align("start").child(body).child(right).into()
+				"The ssh host the database is reached through (from ~/.ssh/config), or this machine".to_owned()
+			})
+			.child(select)
+			.into()
 	}
 
-	fn field_hint(&self, f: FormField) -> Option<String> {
-		match f {
-			FormField::Host => Some(
-				if self.form.where_ == WHERE_DIRECT {
-					"the database host, from this machine"
-				} else {
-					"as the ssh host (or this machine) sees it"
+	/// SQL Server's login method: it decides what else is required, so it sits with the required fields.
+	fn login_field(&self) -> Node<Wire> {
+		ui::field(label_of("Login", true))
+			.key("f_auth")
+			.child(
+				ui::select()
+					.key("in")
+					.value(self.form.auth.key())
+					.option(SelectOption::new("sql", "SQL login (user and password)"))
+					.option(SelectOption::new("windows", "Windows (SSPI, on Windows)"))
+					.option(SelectOption::new("entra", "Microsoft Entra (token from az)"))
+					.on_change(|c| Msg::AuthChange(c.value.as_str().unwrap_or("sql").to_owned()).into()),
+			)
+			.into()
+	}
+
+	/// The folded section: what has a default or is rarely needed.
+	fn more_options(&self, problems: &[(Option<FormField>, String)]) -> Node<Wire> {
+		let f = &self.form;
+		let mut col = ui::col().key("more").gap("md");
+		col = col.child(
+			ui::row()
+				.key("toggle")
+				.gap("sm")
+				.align("center")
+				.child(
+					ui::button("More options")
+						.key("button")
+						.variant("quiet")
+						.size("sm")
+						.icon(if f.more { "chev" } else { "chev-r" })
+						.keys(["alt", "m"])
+						.on_click(Msg::More.into()),
+				)
+				.child(ui::text(spans![ui::span(self.more_summary()).style("muted")]).key("what")),
+		);
+		if !f.more {
+			return col.into();
+		}
+		let port_hint = if f.mssql() {
+			format!("{} unless the instance listens elsewhere", f.kind.default_port())
+		} else {
+			format!("{} when empty", f.kind.default_port())
+		};
+		col = col.child(self.field_with(FormField::Port, "Port", Some(&port_hint), problems, false));
+		if f.mssql() {
+			col = col
+				.child(self.field_with(
+					FormField::Database,
+					"Database",
+					Some("empty: the login's default database; the sidebar lists every database anyway, so a connection to master shows them all"),
+					problems,
+					false,
+				))
+				.child(self.field_with(
+					FormField::Instance,
+					"Instance",
+					Some("a named instance (SQLEXPRESS): its port is looked up through SQL Browser, so the port stays 1433"),
+					problems,
+					false,
+				));
+			if f.auth == Auth::Windows {
+				col = col.child(self.field_with(
+					FormField::User,
+					"User",
+					Some("DOMAIN\\user with a password; empty for the current Windows user"),
+					problems,
+					false,
+				));
+			}
+			if f.auth == Auth::Entra {
+				col = col.child(self.field_with(
+					FormField::TokenCommand,
+					"Token command",
+					Some(&format!("prints an access token; empty: {}", config::default_token_command())),
+					problems,
+					false,
+				));
+			}
+			col = col
+				.child(
+					ui::field("Encryption").key("f_encrypt").child(
+						ui::select()
+							.key("in")
+							.value(f.encrypt.key())
+							.option(SelectOption::new("required", "required"))
+							.option(SelectOption::new("on", "on (when the server offers it)"))
+							.option(SelectOption::new("off", "off (login only; Azure refuses)"))
+							.on_change(|c| {
+								Msg::EncryptChange(c.value.as_str().unwrap_or("required").to_owned()).into()
+							}),
+					),
+				)
+				.child(
+					ui::switch("Trust the server certificate")
+						.key("trust")
+						.hint("Skips checking the certificate: for a server with a self-signed one")
+						.on(f.trust)
+						.on_change(|c| Msg::Trust(c.value.as_bool().unwrap_or(false)).into()),
+				);
+		} else {
+			col = col
+				.child(self.field_with(
+					FormField::Container,
+					"Container",
+					Some(
+						"only for a server with no published port: its address is looked up on the host at every connect",
+					),
+					problems,
+					false,
+				))
+				.child(
+					ui::field("TLS").key("f_ssl").child(
+						ui::select()
+							.key("in")
+							.value(match f.sslmode {
+								SslMode::Prefer => "prefer",
+								SslMode::Disable => "disable",
+								SslMode::Require => "require",
+							})
+							.option(SelectOption::new("prefer", "prefer"))
+							.option(SelectOption::new("disable", "disable"))
+							.option(SelectOption::new("require", "require"))
+							.on_change(|c| Msg::SslChange(c.value.as_str().unwrap_or("prefer").to_owned()).into()),
+					),
+				);
+		}
+		col.into()
+	}
+
+	/// What the folded section holds, in a line: the values that are not the defaults, else the names.
+	fn more_summary(&self) -> String {
+		let f = &self.form;
+		if f.more {
+			return String::new();
+		}
+		let port = f.port.text();
+		let port = port.trim();
+		let mut parts: Vec<String> = Vec::new();
+		parts.push(format!(
+			"port {}",
+			if port.is_empty() { f.kind.default_port().to_string() } else { port.to_owned() }
+		));
+		if f.mssql() {
+			parts.push(format!("encryption {}", f.encrypt.key()));
+			if !f.database.text().trim().is_empty() {
+				parts.push(format!("database {}", f.database.text().trim()));
+			} else {
+				parts.push("database: the login's default".to_owned());
+			}
+		} else {
+			parts.push(format!(
+				"TLS {}",
+				match f.sslmode {
+					SslMode::Prefer => "prefer",
+					SslMode::Disable => "disable",
+					SslMode::Require => "require",
 				}
-				.to_owned(),
-			),
+			));
+			if !f.container.text().trim().is_empty() {
+				parts.push(format!("container {}", f.container.text().trim()));
+			}
+		}
+		parts.join(" · ")
+	}
+
+	fn field_hint(&self, f: FormField) -> Option<&'static str> {
+		match f {
+			FormField::Host => Some(if self.form.where_ == WHERE_DIRECT {
+				"the database host, from this machine"
+			} else {
+				"as the ssh host (or this machine) sees it"
+			}),
 			_ => None,
 		}
 	}
 
-	/// One labelled text field. `name` is the configuration field its error would name.
-	fn field(&self, key: &str, label: &str, hint: Option<String>, config_field: Option<&str>) -> Node<Wire> {
-		let ff = FormField::ALL.iter().copied().find(|f| f.key() == key).unwrap_or(FormField::Name);
+	/// One text field, marked `*` when the form requires it.
+	fn field(
+		&self,
+		ff: FormField,
+		label: &str,
+		hint: Option<&str>,
+		problems: &[(Option<FormField>, String)],
+	) -> Node<Wire> {
+		self.field_with(ff, label, hint, problems, self.form.required(ff))
+	}
+
+	fn field_with(
+		&self,
+		ff: FormField,
+		label: &str,
+		hint: Option<&str>,
+		problems: &[(Option<FormField>, String)],
+		required: bool,
+	) -> Node<Wire> {
 		let buf = match ff {
 			FormField::Host => &self.form.host,
 			FormField::Name => &self.form.name,
@@ -1541,45 +1871,37 @@ impl Ui {
 			FormField::Instance => &self.form.instance,
 			FormField::TokenCommand => &self.form.token_command,
 		};
-		let mut field = ui::field(label.to_owned()).key(format!("f_{key}"));
+		let mut field = ui::field(label_of(label, required)).key(format!("f_{}", ff.key()));
 		if let Some(h) = hint {
-			field = field.hint(h);
+			field = field.hint(h.to_owned());
 		}
-		let mssql = self.form.mssql();
-		let required = match ff {
-			FormField::Name => true,
-			FormField::Database => !mssql,
-			FormField::User => !mssql || self.form.auth == Auth::Sql,
-			_ => false,
-		};
-		if let Some((at, message)) = &self.form.bad
-			&& (at.as_deref() == config_field || (at.is_none() && ff == FormField::Name && false))
-			&& self.form.attempted
-		{
+		if let Some((_, message)) = problems.iter().find(|(f, _)| *f == Some(ff)) {
 			field = field.error(message.clone());
-		} else if required && self.form.attempted && buf.text().trim().is_empty() {
-			field = field.error("required".to_owned());
 		}
-		field
-			.child(
-				ui::input()
-					.key("in")
-					.text(buf.text())
-					.cursor(buf.cursor_utf16())
-					.mono(matches!(
-						ff,
-						FormField::Host
-							| FormField::Port
-							| FormField::Container
-							| FormField::Instance
-							| FormField::TokenCommand
-					))
-					.aria(label.to_owned())
-					.on_focus(Msg::Focus(ff).into())
-					.on_edit(move |e| Msg::Edit(ff, e.from, e.to, e.text.clone(), e.cursor, e.len).into())
-					.on_undo(Msg::Undo(ff).into()),
-			)
-			.into()
+		let placeholder = match ff {
+			FormField::Port => Some(self.form.kind.default_port().to_string()),
+			_ => None,
+		};
+		let mut input = ui::input()
+			.key("in")
+			.text(buf.text())
+			.cursor(buf.cursor_utf16())
+			.mono(matches!(
+				ff,
+				FormField::Host
+					| FormField::Port
+					| FormField::Container
+					| FormField::Instance
+					| FormField::TokenCommand
+			))
+			.aria(label.to_owned())
+			.on_focus(Msg::Focus(ff).into())
+			.on_edit(move |e| Msg::Edit(ff, e.from, e.to, e.text.clone(), e.cursor, e.len).into())
+			.on_undo(Msg::Undo(ff).into());
+		if let Some(p) = placeholder {
+			input = input.placeholder(p);
+		}
+		field.child(input).into()
 	}
 
 	fn discovery(&self) -> Node<Wire> {
@@ -1633,7 +1955,7 @@ impl Ui {
 						.on_select(|i| Msg::Pick(i.to_owned()).into())
 						.on_activate(|i| Msg::Pick(i.to_owned()).into());
 					if f.zone == Zone::Found {
-						list = list.selected(format!("main.body.left.found.servers.{}", f.found_sel));
+						list = list.selected(format!("{}.form.found.servers.{}", self.root, f.found_sel));
 					}
 					for (i, s) in d.found.iter().enumerate() {
 						list = list.child(
@@ -1681,7 +2003,7 @@ impl Ui {
 						.on_select(|i| Msg::Pick(i.to_owned()).into())
 						.on_activate(|i| Msg::Pick(i.to_owned()).into());
 					if f.zone == Zone::Found {
-						list = list.selected(format!("main.body.left.found.servers.{}", f.found_sel));
+						list = list.selected(format!("{}.form.found.servers.{}", self.root, f.found_sel));
 					}
 					for (i, s) in d.servers.iter().enumerate() {
 						list = list.child(
@@ -1706,10 +2028,6 @@ impl Ui {
 		match &f.test {
 			TestState::Idle => {
 				card = card.meta("opens the tunnel, logs in and asks the server who it is; nothing is saved").end(run);
-				if let Some((_, message)) = &f.bad {
-					card =
-						card.tone("error").child(ui::text(spans![ui::span(message.clone()).style("error")]).key("bad"));
-				}
 			}
 			TestState::Running(step) => {
 				card = card.status("running").meta(step.clone()).end(run.busy(true));
@@ -1796,6 +2114,28 @@ impl Ui {
 	}
 }
 
+/// A field's label, with a red `*` after it when the form requires the field.
+fn label_of(label: &str, required: bool) -> Vec<ui::Span> {
+	if required { spans![label.to_owned(), ui::span(" *").style("error")] } else { spans![label.to_owned()] }
+}
+
+/// "Fill in Name, Database and User." or the one message the configuration's rules gave.
+fn problem_summary(problems: &[(Option<FormField>, String)]) -> String {
+	let missing: Vec<&str> = problems
+		.iter()
+		.filter(|(f, m)| f.is_some() && m == "required")
+		.filter_map(|(f, _)| f.map(FormField::label))
+		.collect();
+	if !missing.is_empty() && missing.len() == problems.len() {
+		return match missing.as_slice() {
+			[one] => format!("Can't continue: {one} is required."),
+			[head @ .., last] => format!("Can't continue: {} and {last} are required.", head.join(", ")),
+			[] => String::new(),
+		};
+	}
+	problems.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>().join("; ")
+}
+
 /// "via ds1 · localhost:5105", "container wiki-js-db-1 via ds1".
 fn where_text(c: &Connection) -> String {
 	let route = c.ssh.as_ref().map_or_else(|| "this machine".to_owned(), |a| format!("via {a}"));
@@ -1809,8 +2149,9 @@ fn first_line(text: &str) -> String {
 	text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("failed").to_owned()
 }
 
-/// Runs the screen until it ends. When the person chose Open, this process is replaced by `tern-db open NAME`.
-pub fn run(path: &Path, start: &Start) -> Result<(), tern_sdk::Error> {
+/// Runs the screen until it ends. When the person chose Open, this process is replaced by `tern-db open NAME`. As a
+/// `popup` (a floated pane) there is no Open: the pane closes when the screen ends.
+pub fn run(path: &Path, start: &Start, popup: bool) -> Result<(), tern_sdk::Error> {
 	let options =
 		Options::new().app("tern-db").version(env!("CARGO_PKG_VERSION")).feature(feature::EDIT).feature(feature::UNDO);
 	let mut session = crate::stdio::connect::<Wire>(
@@ -1824,6 +2165,9 @@ pub fn run(path: &Path, start: &Start) -> Result<(), tern_sdk::Error> {
 	};
 	let sf: Surface = session.open(SurfaceOptions::screen().title(title.to_owned()).font(Font::Sans))?;
 	let mut ui = Ui::new(path.to_owned(), session.waker(), start, sshconfig::hosts(&sshconfig::default_path()));
+	if popup {
+		ui = ui.popup();
+	}
 	session.render(sf, ui.view())?;
 	if let Some(Some(f)) = ui.take_focus() {
 		session.focus(sf, Some(&f))?;
@@ -1943,6 +2287,7 @@ mod tests {
 			encrypt: None,
 			trust_server_certificate: None,
 			token_command: None,
+			visibility: Visibility::default(),
 		};
 		let f = Form::of(&c);
 		assert_eq!((f.where_.as_str(), f.editing.as_deref(), f.shows_host()), ("ds1", Some("wiki (ds1)"), false));
@@ -1966,7 +2311,10 @@ mod tests {
 	#[test]
 	fn tab_visits_the_visible_fields_in_order() {
 		let mut f = Form::new();
-		assert_eq!(f.tab_stops().first(), Some(&FormField::Host));
+		assert_eq!(f.tab_stops(), [FormField::Name, FormField::Host, FormField::Database, FormField::User]);
+		f.more = true;
+		assert_eq!(f.tab_stops().last(), Some(&FormField::Container), "the folded fields come after, when open");
+		f.more = false;
 		f.container = with(TextBuf::single_line(), "pg");
 		assert!(!f.tab_stops().contains(&FormField::Host), "a container replaces the host");
 		assert!(!f.tab_stops().contains(&FormField::Password));
@@ -2005,7 +2353,9 @@ mod tests {
 		f.user = with(TextBuf::single_line(), "ignored");
 		let c = f.to_connection().unwrap();
 		assert_eq!((c.user.as_str(), c.token_command.as_deref()), ("", Some("echo t")));
-		assert!(!f.tab_stops().contains(&FormField::User) && f.tab_stops().contains(&FormField::TokenCommand));
+		assert!(!f.tab_stops().contains(&FormField::User) && !f.tab_stops().contains(&FormField::TokenCommand));
+		f.more = true;
+		assert!(f.tab_stops().contains(&FormField::TokenCommand), "the token command is an optional field");
 		// Windows auth keeps the optional user; SQL needs one.
 		f.auth = Auth::Sql;
 		f.user.clear();
@@ -2032,5 +2382,90 @@ mod tests {
 		f.port.insert("5115");
 		f.set_kind(Kind::Mssql);
 		assert_eq!(f.port.text(), "5115", "a port the person chose stays");
+	}
+
+	fn missing(f: &Form) -> Vec<FormField> {
+		f.problems().into_iter().filter_map(|(f, m)| (m == "required").then_some(f).flatten()).collect()
+	}
+
+	#[test]
+	fn what_a_form_requires_depends_on_the_server_type_and_the_login() {
+		// PostgreSQL: name, database and user; the host is localhost until it is typed (and is the point of Direct).
+		let mut f = Form::new();
+		assert_eq!(missing(&f), [FormField::Name, FormField::Database, FormField::User]);
+		f.where_ = WHERE_DIRECT.to_owned();
+		f.host.clear();
+		assert_eq!(missing(&f), [FormField::Name, FormField::Host, FormField::Database, FormField::User]);
+		// SQL Server with a SQL login: a name and a user; the database is optional.
+		let mut f = Form::new();
+		f.set_kind(Kind::Mssql);
+		assert_eq!(missing(&f), [FormField::Name, FormField::User]);
+		assert!(!f.required(FormField::Database));
+		// Entra: a name; there is no user and the database is optional (a `master` connection lists them all).
+		f.auth = Auth::Entra;
+		assert_eq!(missing(&f), [FormField::Name]);
+		// Windows: the user is optional too.
+		f.auth = Auth::Windows;
+		assert_eq!(missing(&f), [FormField::Name]);
+		assert!(f.required(FormField::Name) && !f.required(FormField::Port) && !f.required(FormField::Container));
+	}
+
+	#[test]
+	fn the_optional_fields_are_the_folded_ones_and_the_database_of_sql_server_is_among_them() {
+		let mut f = Form::new();
+		for field in [FormField::Port, FormField::Container, FormField::Instance, FormField::TokenCommand] {
+			assert!(f.in_more(field), "{field:?}");
+		}
+		assert!(!f.in_more(FormField::Database) && !f.in_more(FormField::User), "PostgreSQL asks for both up front");
+		f.set_kind(Kind::Mssql);
+		assert!(f.in_more(FormField::Database), "a SQL Server database is optional");
+		assert!(!f.in_more(FormField::Name) && !f.in_more(FormField::Host));
+	}
+
+	#[test]
+	fn an_empty_port_is_the_engines_own_and_a_save_that_names_a_folded_field_opens_it() {
+		let mut f = form_with("a", "", "d", "u");
+		assert_eq!(f.to_connection().unwrap().port, 5432);
+		f.set_kind(Kind::Mssql);
+		f.user = with(TextBuf::single_line(), "sa");
+		f.port.clear();
+		assert_eq!(f.to_connection().unwrap().port, 1433);
+		// A bad port is in "More options": saving opens it and gives the port the keys.
+		let mut ui = Ui::new(std::env::temp_dir().join("tern-db-connui-nothing2.toml"), None, &Start::Add, vec![]);
+		ui.form = form_with("a", "99999", "d", "u");
+		assert!(!ui.form.more);
+		ui.save();
+		assert!(ui.form.more, "the field that is wrong is shown");
+		assert_eq!(ui.form.focus, FormField::Port);
+		assert_eq!(ui.form.problems().first().map(|(f, _)| *f), Some(Some(FormField::Port)));
+	}
+
+	#[test]
+	fn a_connection_with_non_default_options_comes_back_with_them_in_view_and_keeps_what_it_shows() {
+		let base = Connection {
+			name: "wiki".to_owned(),
+			kind: Kind::Postgres,
+			ssh: None,
+			host: "localhost".to_owned(),
+			port: 5432,
+			database: "wiki".to_owned(),
+			user: "wiki".to_owned(),
+			read_only: true,
+			sslmode: SslMode::Prefer,
+			container: None,
+			instance: None,
+			auth: None,
+			encrypt: None,
+			trust_server_certificate: None,
+			token_command: None,
+			visibility: Visibility::default(),
+		};
+		assert!(!Form::of(&base).more, "everything is at its default: nothing to show");
+		assert!(Form::of(&Connection { port: 5105, ..base.clone() }).more);
+		assert!(Form::of(&Connection { sslmode: SslMode::Require, ..base.clone() }).more);
+		let mut chosen = base.clone();
+		chosen.visibility.databases = Some(vec!["a".to_owned()]);
+		chosen.visibility.schemas.insert("a".to_owned(), vec!["s".to_owned()]);
+		assert_eq!(Form::of(&chosen).to_connection().unwrap(), chosen, "editing the form does not lose the choice");
 	}
 }

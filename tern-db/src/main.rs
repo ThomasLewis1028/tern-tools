@@ -41,13 +41,24 @@ enum Command {
 		name: Option<String>,
 	},
 	/// Add a connection: a form that can look for PostgreSQL servers on an ssh host, then tests and saves it.
-	Add,
+	Add {
+		/// For a pane that closes when the form is done (the plugin floats one): no "Open now".
+		#[arg(long)]
+		popup: bool,
+	},
 	/// Manage the connections: edit, duplicate, delete, test, open.
-	Connections,
+	Connections {
+		/// For a pane that closes when the screen is done: no "Open".
+		#[arg(long)]
+		popup: bool,
+	},
 	/// Edit one connection in the form.
 	Edit {
 		/// The connection's name.
 		name: String,
+		/// For a pane that closes when the form is done: no "Open now".
+		#[arg(long)]
+		popup: bool,
 	},
 }
 
@@ -70,9 +81,11 @@ fn main() -> ExitCode {
 fn run(command: &Command, path: &std::path::Path) -> Result<(), String> {
 	// These show a broken configuration themselves, so they do not need a valid one.
 	match command {
-		Command::Add => return connui::run(path, &Start::Add).map_err(|e| e.to_string()),
-		Command::Connections => return connui::run(path, &Start::Manage).map_err(|e| e.to_string()),
-		Command::Edit { name } => return connui::run(path, &Start::Edit(name.clone())).map_err(|e| e.to_string()),
+		Command::Add { popup } => return connui::run(path, &Start::Add, *popup).map_err(|e| e.to_string()),
+		Command::Connections { popup } => return connui::run(path, &Start::Manage, *popup).map_err(|e| e.to_string()),
+		Command::Edit { name, popup } => {
+			return connui::run(path, &Start::Edit(name.clone()), *popup).map_err(|e| e.to_string());
+		}
 		_ => {}
 	}
 	let connections = config::load(path).map_err(|e| e.to_string())?;
@@ -93,14 +106,14 @@ fn run(command: &Command, path: &std::path::Path) -> Result<(), String> {
 		Command::Open { name } => {
 			if connections.is_empty() {
 				// Nothing to show yet: the add form, which opens the window on the connection it saves.
-				return connui::run(path, &Start::Add).map_err(|e| e.to_string());
+				return connui::run(path, &Start::Add, false).map_err(|e| e.to_string());
 			}
 			if let Some(name) = name {
 				config::find(connections, name).map_err(|e| e.to_string())?;
 			}
 			app::run(path.to_owned(), name.clone()).map_err(|e| e.to_string())
 		}
-		Command::Add | Command::Connections | Command::Edit { .. } => Ok(()),
+		Command::Add { .. } | Command::Connections { .. } | Command::Edit { .. } => Ok(()),
 	}
 }
 

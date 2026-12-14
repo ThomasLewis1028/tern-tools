@@ -23,7 +23,9 @@ use super::{
 	Canceller, ColumnKind, ColumnMeta, Completed, DbError, Driver, Edited, ErrorInfo, ErrorKind, ExportDone, Follow,
 	Page, Progress, Request, Shape, Sink, SourceTable, Target,
 };
-use crate::catalog::{Catalog, Column, Index, RelKind, Relation, Schema};
+use crate::catalog::{
+	Catalog, Column, DatabaseList, DatabaseName, Index, RelKind, Relation, Schema, SchemaName, Scope,
+};
 use crate::config::SslMode;
 use crate::dialect::Dialect;
 use crate::edit::{RowData, TableInfo};
@@ -383,8 +385,16 @@ impl Driver for PgDriver {
 		self.run(request, sink)
 	}
 
-	fn load_catalog(&mut self, _database: Option<&str>, include_system: bool) -> Result<Catalog, DbError> {
-		load_catalog(&mut self.client, include_system)
+	fn load_catalog(&mut self, _database: Option<&str>, scope: &Scope) -> Result<Catalog, DbError> {
+		load_catalog(&mut self.client, scope)
+	}
+
+	fn list_databases(&mut self) -> Result<DatabaseList, DbError> {
+		list_databases(&mut self.client)
+	}
+
+	fn list_schemas(&mut self, _database: Option<&str>) -> Result<Vec<SchemaName>, DbError> {
+		list_schemas(&mut self.client)
 	}
 
 	fn describe_table(&mut self, oid: u32) -> Result<TableInfo, DbError> {
@@ -499,22 +509,70 @@ fn relkind(c: &str) -> Option<RelKind> {
 	}
 }
 
-/// Reads schemas, relations, columns and indexes with four catalog queries.
-fn load_catalog(client: &mut Client, include_system: bool) -> Result<Catalog, DbError> {
-	let e = |e: postgres::Error| db_error(&e);
-	// pg_toast and temp schemas are never interesting; pg_catalog and information_schema only when asked.
-	let hide = if include_system {
-		"n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%'"
+/// Which schemas a statement over `pg_namespace n` covers: the ones `scope` names, else every one that is not
+/// PostgreSQL's own (`pg_catalog`, `information_schema`), or with `system` every one but toast and temporary schemas.
+fn namespace_filter(scope: &Scope) -> String {
+	if let Some(list) = scope.sql_list(false) {
+		format!("n.nspname IN ({list})")
+	} else if scope.system {
+		"n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%'".to_owned()
 	} else {
-		"n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'"
-	};
+		"n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'".to_owned()
+	}
+}
+
+fn is_system_schema(name: &str) -> bool {
+	name == "information_schema" || name.starts_with("pg_")
+}
+
+/// Every database the role can connect to, which is what it can open from the sidebar: templates are never listed, and
+/// one that refuses connections or this role could not log in to would only fail when opened. The one this session is
+/// in is always there. The privilege is asked by OID: by name it raises an error for a database dropped after the
+/// query began, by OID it answers NULL. PostgreSQL has no databases of its own to set apart.
+fn list_databases(client: &mut Client) -> Result<DatabaseList, DbError> {
+	let e = |e: postgres::Error| db_error(&e);
+	let current: String = client.query_one("SELECT current_database()::text", &[]).map_err(e)?.get(0);
+	let databases = client
+		.query(
+			"SELECT datname::text FROM pg_database \
+			 WHERE (NOT datistemplate AND datallowconn AND has_database_privilege(oid, 'CONNECT')) \
+			   OR datname = current_database() ORDER BY 1",
+			&[],
+		)
+		.map_err(e)?
+		.iter()
+		.map(|r| DatabaseName { name: r.get(0), system: false })
+		.collect();
+	Ok(DatabaseList { current, databases })
+}
+
+/// The schemas of this session's database, toast and temporary ones left out, the engine's own marked.
+fn list_schemas(client: &mut Client) -> Result<Vec<SchemaName>, DbError> {
+	Ok(client
+		.query(
+			"SELECT nspname::text FROM pg_namespace WHERE nspname NOT LIKE 'pg\\_toast%' AND nspname NOT LIKE 'pg\\_temp%' ORDER BY 1",
+			&[],
+		)
+		.map_err(|e| db_error(&e))?
+		.iter()
+		.map(|r| {
+			let name: String = r.get(0);
+			SchemaName { system: is_system_schema(&name), name }
+		})
+		.collect())
+}
+
+/// Reads the schemas `scope` covers, with their relations, columns and indexes, in four catalog queries.
+fn load_catalog(client: &mut Client, scope: &Scope) -> Result<Catalog, DbError> {
+	let e = |e: postgres::Error| db_error(&e);
+	let hide = namespace_filter(scope);
 	let mut schemas: Vec<Schema> = client
 		.query(&format!("SELECT n.nspname::text FROM pg_namespace n WHERE {hide} ORDER BY 1"), &[])
 		.map_err(e)?
 		.iter()
 		.map(|r| {
 			let name: String = r.get(0);
-			Schema { system: name == "information_schema" || name.starts_with("pg_"), name, relations: Vec::new() }
+			Schema { system: is_system_schema(&name), name, relations: Vec::new() }
 		})
 		.collect();
 	let rel_rows = client
@@ -590,28 +648,7 @@ fn load_catalog(client: &mut Client, include_system: bool) -> Result<Catalog, Db
 		}
 	}
 	let here = client.query_one("SELECT current_database()::text, current_schemas(false)::text[]", &[]).map_err(e)?;
-	// Every database the login can connect to, which is what it can open from the sidebar: templates are never
-	// listed, and one that refuses connections or this role could not log in to would only fail when opened. The one
-	// this session is in is always there. The privilege is asked by OID: by name it raises an error for a database
-	// dropped after the query began, by OID it answers NULL.
-	let databases: Vec<String> = client
-		.query(
-			"SELECT datname::text FROM pg_database \
-			 WHERE (NOT datistemplate AND datallowconn AND has_database_privilege(oid, 'CONNECT')) \
-			   OR datname = current_database() ORDER BY 1",
-			&[],
-		)
-		.map_err(e)?
-		.iter()
-		.map(|r| r.get(0))
-		.collect();
-	Ok(Catalog {
-		dialect: Dialect::Postgres,
-		database: Some(here.get(0)),
-		databases,
-		schemas,
-		search_path: here.get(1),
-	})
+	Ok(Catalog { dialect: Dialect::Postgres, database: Some(here.get(0)), schemas, search_path: here.get(1) })
 }
 
 struct PgCanceller {

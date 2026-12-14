@@ -311,6 +311,7 @@ mod tests {
 			encrypt: None,
 			trust_server_certificate: None,
 			token_command: None,
+			visibility: crate::config::Visibility::default(),
 		}
 	}
 

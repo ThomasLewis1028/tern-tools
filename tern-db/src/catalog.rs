@@ -81,6 +81,72 @@ pub struct Schema {
 	pub relations: Vec<Relation>,
 }
 
+/// A database on the server, as the picker and the sidebar list it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatabaseName {
+	/// Its name.
+	pub name: String,
+	/// One of the engine's own (`master`, `tempdb`, `model`, `msdb`): behind the "System" toggle.
+	pub system: bool,
+}
+
+/// What a server answers to "which databases are there": the ones the login can open, in the server's order, and the one
+/// this session is in. Read without loading any catalog.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DatabaseList {
+	/// The database the session is in (where a console without one of its own works).
+	pub current: String,
+	/// Every database the login can open.
+	pub databases: Vec<DatabaseName>,
+}
+
+/// A schema of a database, listed without reading what is in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemaName {
+	/// Its name.
+	pub name: String,
+	/// One of the engine's own (`pg_catalog`, `sys`…).
+	pub system: bool,
+}
+
+/// Which schemas a catalog read covers. What is outside it is never queried.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Scope {
+	/// With no schemas named: the engine's own as well.
+	pub system: bool,
+	/// Exactly these schemas (the engine's own too, when named); `None` is every one that is not the engine's own.
+	pub schemas: Option<Vec<String>>,
+}
+
+impl Scope {
+	/// Every schema but the engine's own.
+	pub fn user() -> Self {
+		Self::default()
+	}
+
+	/// Every schema, the engine's own included.
+	pub fn system() -> Self {
+		Self { system: true, schemas: None }
+	}
+
+	/// Exactly the schemas named.
+	pub fn only(schemas: Vec<String>) -> Self {
+		Self { system: false, schemas: Some(schemas) }
+	}
+
+	/// The schemas as an SQL list of string literals (`'a', 'b'`; `N'…'` for SQL Server), or `None` for no restriction.
+	pub fn sql_list(&self, national: bool) -> Option<String> {
+		let prefix = if national { "N" } else { "" };
+		self.schemas.as_ref().map(|names| {
+			if names.is_empty() {
+				format!("{prefix}''")
+			} else {
+				names.iter().map(|n| format!("{prefix}'{}'", n.replace('\'', "''"))).collect::<Vec<_>>().join(", ")
+			}
+		})
+	}
+}
+
 /// Every schema the connection can see in one database; a server has several, each read on its own.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Catalog {
@@ -88,8 +154,6 @@ pub struct Catalog {
 	pub dialect: Dialect,
 	/// The database these schemas belong to.
 	pub database: Option<String>,
-	/// The databases on the server that the login can open (templates left out), in the catalog of any of them.
-	pub databases: Vec<String>,
 	/// The schemas, by name.
 	pub schemas: Vec<Schema>,
 	/// The schemas an unqualified name is looked up in, in order (the session's search path, or the login's default
@@ -252,7 +316,6 @@ pub mod fixture {
 		Catalog {
 			dialect: Dialect::Postgres,
 			database: None,
-			databases: Vec::new(),
 			schemas: vec![
 				Schema {
 					name: "pg_catalog".into(),

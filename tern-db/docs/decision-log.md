@@ -1120,3 +1120,82 @@ connection's sidebar card until it disconnects, not only in the notice.
 
 **Not done:** the handoff suggested a plugin setting to prefer the Windows `tern-db.exe` under WSL. The repository decision log's DEC-011 (WSL tabs) records that no
 Windows program's output reaches Tern from a WSL pane, so the Linux binary stays.
+
+## DEC-044 - Which databases and schemas show is chosen per connection and stored in `connections.toml`
+
+**Date:** 2026-12-14
+**Status:** Decided
+
+A server can hold dozens of databases the person never uses. Right-click menus on the sidebar choose what shows, as DataGrip does:
+a connection's **Choose databases…**, a database's **Choose schemas…** and **Hide this database**, a schema's **Hide this schema**
+(a database that is listed only because a console works in it offers **Show this database**). The choice is stored in the
+connection's block: `databases = ["CRM", "Accounting"]` (absent: every database but the engine's own) and a
+`[connection.schemas]` table, `CRM = ["dbo"]` (a database without an entry: every schema but the engine's own). It is written with
+`toml_edit` (`connedit::set_visibility`), so comments and order survive, and a choice equal to the default is not written at all, so
+a database created later still shows up. A mistake in the file is refused with the field named (`databases`, `schemas`).
+
+**Only what is chosen is read.** The catalog thread no longer reads a catalog at start: it lists the server's databases
+(`Driver::list_databases`, one cheap query that also says which one the session is in and which are the engine's own) and the
+window then reads the catalog of the connection's own database and of each shown database that is open. A catalog is read with a
+`Scope` (`Driver::load_catalog`), and the SQL of all three catalog queries is restricted to the schemas named, so a hidden schema is
+not queried either. A checklist of schemas comes from `Driver::list_schemas`, which reads names only. Hiding drops the catalog from
+memory, so completion offers only what is shown; a changed choice of schemas reads that database again. `Catalog::databases` is gone:
+the list is not a property of one database's catalog.
+
+**A console in a hidden database keeps working.** The database stays on the list, greyed and marked "hidden", while a console is
+bound to it; it does not open and nothing of it is read.
+
+**Alternatives considered:**
+- *Hide in the window state file:* rejected; the choice belongs with the connection, is shared by every window and survives a
+  moved state directory.
+- *Read everything and filter the view:* rejected; the point is that a hidden database is never queried, which on a server with
+  hundreds of databases is also the speed.
+
+**Consequences:** the "System" toggle still shows the engine's own databases and schemas where nothing was chosen; a chosen list names
+them explicitly. The checklist's "Show system databases" switch appears only for engines that have such databases (SQL Server).
+PostgreSQL has no system databases (templates are never listed). Rows of a list of more than 200 items are virtual in Tern and do not
+carry their own right-click menu: the connection menu is not affected, and the keyboard offers no equivalent yet.
+
+## DEC-045 - The connection form asks for what is required first and folds the rest
+
+**Date:** 2026-12-14
+**Status:** Decided
+
+The form shows the server type, then the fields a connection of that type needs, marked `*`: PostgreSQL name, where, host,
+database and user; SQL Server name, where, host, login method and, for a SQL login, user (Entra and Windows need no user; the database
+is optional because a connection to `master` lists every database). Read-only stays in view beside them because it is the choice
+that matters. Everything with a default is under **More options** (alt+m): port (empty is the engine's own and the field says so),
+container and TLS for PostgreSQL; database, instance, a Windows user, the token command, encryption and certificate trust for SQL
+Server. The fold shows what is inside it in one line and opens by itself when a problem is in it, or when an edited connection is not
+at its defaults. Save and Test validate the whole form at once and say what is missing next to each field and in one line at the top
+(`Can't continue: Name, Database and User are required.`); a mistake the configuration's rules find is put on its field. The page is one
+column, so it fits a popup. Hand-written layout work is in `connui.rs` (`form_content`).
+
+## DEC-046 - Add, Edit and Manage are an overlay over the window
+
+**Date:** 2026-12-14
+**Status:** Decided
+
+The sidebar's + and manage buttons and the connection menu's **Edit connection…** open the form (or the list) as a modal `overlay`
+in the surface's `layer`, over the window (DEC-029 had it replace the window). Escape or Cancel closes it. A save, a copy or a delete
+is read back at once, so the sidebar changes behind the overlay; whether the connection settings or only what shows changed decides
+if its login is dropped (a changed choice of databases never ends a session). The overlay and the screen of `tern-db add` are the same
+code (`connui::Ui::embedded` and `::popup`); node ids start at `layer.conn` instead of `main`.
+
+## DEC-047 - The palette's add and manage open in a floated pane; any window follows `connections.toml`
+
+**Date:** 2026-12-14
+**Status:** Decided
+
+**Add database connection…** and **Manage database connections** split a pane off the focused one and float it over it
+(`cx.layout:float`, asking for 60% by 70%, top right, focused, and again once it has focus), type `tern-db add --popup` or
+`connections --popup` into it followed by the shell's own "exit afterwards" (`; exit`, `& exit` in cmd; `shell.line` `then_exit`), so the
+shell ends with tern-db and Tern closes the pane. Polling the shell for its last command was tried and dropped: headless it never fired. `--popup` (tern-db 0.1.7) takes the Open buttons away and puts Save and Cancel in the dock so scrolling the form does not hide
+them; an older tern-db is run without it. Tern clamps a float to a share of the frame: in the headless session the popup came out about
+0.7 by 0.66 of the window when focused. With no focused pane to float over, or when Tern refuses, a tab opens as before. The Linux
+build inside WSL is started the same way (`--config` as before).
+
+Every window looks at the modified time and length of `connections.toml` once a second and reads it again when someone else changed it,
+so a connection saved in a popup, another window or an editor appears without a restart. A file with no connection in it is said once
+and ignored; a changed choice of databases is applied to the open connection without a new login.
+

@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 
 use super::{DbError, Tds, all_rows};
-use crate::catalog::{Catalog, Column, Index, RelKind, Relation, Schema};
+use crate::catalog::{
+	Catalog, Column, DatabaseList, DatabaseName, Index, RelKind, Relation, Schema, SchemaName, Scope,
+};
 use crate::dialect::Dialect;
 use crate::value::Value;
 
@@ -25,31 +27,58 @@ fn flag(v: &Value) -> bool {
 	matches!(v, Value::Bool(true)) || int(v) != 0
 }
 
-/// The databases the login can use, the schemas of the current database with their tables, views, columns and
-/// indexes, and the login's default schema.
-pub async fn load(client: &mut Tds, database: &str, include_system: bool) -> Result<Catalog, DbError> {
-	let sys = u8::from(include_system);
-	// The user databases (and the system ones on request) the login can enter. Azure SQL Database answers NULL for
-	// the access of every database but the current one, so there the whole list comes from a connection to `master`
-	// (see `databases_sql`); from a user database it holds that database and `master`.
-	let databases = all_rows(client, &super::databases_sql(include_system, true))
+/// The databases the login can open, in the server's order, and the one this session is in (`current`, tracked by the
+/// driver). No catalog is read.
+pub async fn list_databases(client: &mut Tds, current: &str) -> Result<DatabaseList, DbError> {
+	let databases = all_rows(client, &super::databases_sql(true, true))
 		.await?
 		.iter()
-		.map(|r| text(&r[0]))
-		.collect::<Vec<_>>();
-	let mut schemas: Vec<Schema> = all_rows(
+		.map(|r| DatabaseName { name: text(&r[0]), system: int(&r[1]) != 0 })
+		.collect();
+	Ok(DatabaseList { current: current.to_owned(), databases })
+}
+
+/// The schemas of the current database, with the engine's own marked, without reading what is in them.
+pub async fn list_schemas(client: &mut Tds) -> Result<Vec<SchemaName>, DbError> {
+	Ok(all_rows(
 		client,
-		&format!(
-			"SELECT CAST(name AS nvarchar(128)) FROM sys.schemas \
-			 WHERE {sys} = 1 OR (name NOT IN ('sys', 'INFORMATION_SCHEMA', 'guest') AND name NOT LIKE 'db[_]%') \
-			 ORDER BY name"
-		),
+		"SELECT CAST(name AS nvarchar(128)) FROM sys.schemas WHERE name NOT LIKE 'db[_]%' ORDER BY name",
 	)
 	.await?
 	.iter()
 	.map(|r| {
 		let name = text(&r[0]);
-		Schema { system: matches!(name.as_str(), "sys" | "INFORMATION_SCHEMA" | "guest"), name, relations: Vec::new() }
+		SchemaName { system: is_system_schema(&name), name }
+	})
+	.collect())
+}
+
+fn is_system_schema(name: &str) -> bool {
+	matches!(name, "sys" | "INFORMATION_SCHEMA" | "guest")
+}
+
+/// The schemas of the current database that `scope` covers, with their tables, views, columns and indexes, and the
+/// login's default schema. A schema outside the scope is not queried at all.
+pub async fn load(client: &mut Tds, database: &str, scope: &Scope) -> Result<Catalog, DbError> {
+	let sys = u8::from(scope.system);
+	let listed = scope.sql_list(true);
+	// The schema names the scope allows; empty means no restriction beyond the system switch.
+	let (schema_where, object_where) = match &listed {
+		Some(list) => (format!("name IN ({list})"), format!("s.name IN ({list})")),
+		None => (
+			format!("({sys} = 1 OR (name NOT IN ('sys', 'INFORMATION_SCHEMA', 'guest') AND name NOT LIKE 'db[_]%'))"),
+			format!("({sys} = 1 OR o.is_ms_shipped = 0)"),
+		),
+	};
+	let mut schemas: Vec<Schema> = all_rows(
+		client,
+		&format!("SELECT CAST(name AS nvarchar(128)) FROM sys.schemas WHERE {schema_where} ORDER BY name"),
+	)
+	.await?
+	.iter()
+	.map(|r| {
+		let name = text(&r[0]);
+		Schema { system: is_system_schema(&name), name, relations: Vec::new() }
 	})
 	.collect();
 	let rels = all_rows(
@@ -58,7 +87,7 @@ pub async fn load(client: &mut Tds, database: &str, include_system: bool) -> Res
 			"SELECT CAST(o.object_id AS int), CAST(s.name AS nvarchar(128)), CAST(o.name AS nvarchar(128)), \
 			   CAST(o.type AS varchar(2)) \
 			 FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
-			 WHERE o.type IN ('U', 'V') AND ({sys} = 1 OR o.is_ms_shipped = 0) ORDER BY s.name, o.name"
+			 WHERE o.type IN ('U', 'V') AND {object_where} ORDER BY s.name, o.name"
 		),
 	)
 	.await?;
@@ -72,7 +101,7 @@ pub async fn load(client: &mut Tds, database: &str, include_system: bool) -> Res
 	}
 	let cols = all_rows(
 		client,
-		"SELECT CAST(c.object_id AS int), CAST(c.name AS nvarchar(128)), \
+		&format!("SELECT CAST(c.object_id AS int), CAST(c.name AS nvarchar(128)), \
 		   CAST(CASE \
 		     WHEN t.name IN ('varchar', 'char', 'varbinary', 'binary') \
 		       THEN t.name + '(' + CASE WHEN c.max_length = -1 THEN 'max' ELSE CAST(c.max_length AS varchar(10)) END + ')' \
@@ -91,8 +120,9 @@ pub async fn load(client: &mut Tds, database: &str, include_system: bool) -> Res
 		 FROM sys.columns c \
 		 JOIN sys.types t ON t.user_type_id = c.user_type_id \
 		 JOIN sys.objects o ON o.object_id = c.object_id \
+		 JOIN sys.schemas s ON s.schema_id = o.schema_id \
 		 LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id \
-		 WHERE o.type IN ('U', 'V') ORDER BY c.object_id, c.column_id",
+		 WHERE o.type IN ('U', 'V') AND {object_where} ORDER BY c.object_id, c.column_id"),
 	)
 	.await?;
 	for r in &cols {
@@ -112,15 +142,19 @@ pub async fn load(client: &mut Tds, database: &str, include_system: bool) -> Res
 	}
 	let idx = all_rows(
 		client,
-		"SELECT CAST(i.object_id AS int), CAST(i.name AS nvarchar(128)), i.is_unique, i.is_primary_key, \
+		&format!(
+			"SELECT CAST(i.object_id AS int), CAST(i.name AS nvarchar(128)), i.is_unique, i.is_primary_key, \
 		   CAST(LOWER(i.type_desc) AS nvarchar(60)), \
 		   CAST(STUFF((SELECT ', ' + c.name FROM sys.index_columns ic \
 		     JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
 		     WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0 \
 		     ORDER BY ic.key_ordinal FOR XML PATH('')), 1, 2, '') AS nvarchar(max)) \
 		 FROM sys.indexes i JOIN sys.objects o ON o.object_id = i.object_id \
+		 JOIN sys.schemas s ON s.schema_id = o.schema_id \
 		 WHERE o.type IN ('U', 'V') AND i.index_id > 0 AND i.is_hypothetical = 0 AND i.name IS NOT NULL \
-		 ORDER BY i.object_id, i.index_id",
+		   AND {object_where} \
+		 ORDER BY i.object_id, i.index_id"
+		),
 	)
 	.await?;
 	for r in &idx {
@@ -135,5 +169,5 @@ pub async fn load(client: &mut Tds, database: &str, include_system: bool) -> Res
 	}
 	let default_schema = all_rows(client, "SELECT CAST(SCHEMA_NAME() AS nvarchar(128))").await?;
 	let search_path = default_schema.first().map(|r| text(&r[0])).into_iter().collect();
-	Ok(Catalog { dialect: Dialect::TSql, database: Some(database.to_owned()), databases, schemas, search_path })
+	Ok(Catalog { dialect: Dialect::TSql, database: Some(database.to_owned()), schemas, search_path })
 }

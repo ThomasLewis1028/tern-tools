@@ -17,7 +17,7 @@ pub mod postgres;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, DatabaseList, SchemaName, Scope};
 use crate::config::{Connection, Kind, SslMode};
 use crate::edit::{RowData, TableInfo};
 use crate::value::Value;
@@ -262,9 +262,15 @@ pub trait Driver: Send {
 	fn execute(&mut self, request: &Request, sink: &mut dyn Sink) -> Result<Completed, DbError>;
 
 	/// Reads the schema catalog of `database` (SQL Server; a PostgreSQL session is in one database and reads that
-	/// one, so the caller picks the session; `None` is the connection's own). With `include_system`, the engine's
-	/// own schemas too.
-	fn load_catalog(&mut self, database: Option<&str>, include_system: bool) -> Result<Catalog, DbError>;
+	/// one, so the caller picks the session; `None` is the connection's own), covering what `scope` names and nothing
+	/// else: the schemas outside it are not queried.
+	fn load_catalog(&mut self, database: Option<&str>, scope: &Scope) -> Result<Catalog, DbError>;
+
+	/// The databases the login can open and the one this session is in, without reading any catalog.
+	fn list_databases(&mut self) -> Result<DatabaseList, DbError>;
+
+	/// The schemas of `database` (same rule as [`Driver::load_catalog`]), without reading what is in them.
+	fn list_schemas(&mut self, database: Option<&str>) -> Result<Vec<SchemaName>, DbError>;
 
 	/// Makes `database` the one this connection works in. A no-op for an engine without that notion (PostgreSQL),
 	/// and when it already is.
@@ -531,6 +537,7 @@ mod tests {
 			encrypt: None,
 			trust_server_certificate: None,
 			token_command: None,
+			visibility: crate::config::Visibility::default(),
 		};
 		Remote { target: Target::new(connection, None), password: Some("pw".into()) }
 	}

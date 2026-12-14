@@ -49,6 +49,7 @@ fn conn(name: &str, port: u16, database: &str, user: &str, container: Option<&st
 		encrypt: None,
 		trust_server_certificate: None,
 		token_command: None,
+		visibility: tern_db::config::Visibility::default(),
 	}
 }
 

@@ -62,6 +62,30 @@ pub struct Row {
 	pub expandable: bool,
 	/// Whether they are shown.
 	pub open: bool,
+	/// A database the person chose not to show, listed only because a console is bound to it. Nothing under it is read
+	/// and it does not open.
+	pub hidden: bool,
+}
+
+/// A database of the connection as the rows list it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+	/// Its name.
+	pub name: String,
+	/// Hidden by the person, and here only for a console that works in it (DEC-044).
+	pub hidden: bool,
+}
+
+impl Listed {
+	/// A database the sidebar shows.
+	pub fn shown(name: impl Into<String>) -> Self {
+		Self { name: name.into(), hidden: false }
+	}
+
+	/// A hidden database that a console is bound to.
+	pub fn hidden(name: impl Into<String>) -> Self {
+		Self { name: name.into(), hidden: true }
+	}
 }
 
 const SEP: char = '\u{1f}';
@@ -69,7 +93,7 @@ const SEP: char = '\u{1f}';
 /// What the rows are made from.
 pub struct Tree<'a> {
 	/// The databases of a server that has several, in order; empty for an engine with one per connection.
-	pub databases: &'a [String],
+	pub databases: &'a [Listed],
 	/// The catalogs read so far, by database (`""` for an engine with one).
 	pub catalogs: &'a HashMap<String, Catalog>,
 	/// Databases whose catalog is being read.
@@ -90,8 +114,22 @@ pub fn rows(tree: &Tree<'_>, expanded: &HashSet<String>) -> Vec<Row> {
 		}
 		return out;
 	}
-	for db in tree.databases {
+	for Listed { name: db, hidden } in tree.databases {
 		let id = database_id(db);
+		if *hidden {
+			out.push(Row {
+				id,
+				depth: 0,
+				target: Target::Database(db.clone()),
+				label: db.clone(),
+				detail: "a console is open in it".to_owned(),
+				value: "hidden".to_owned(),
+				expandable: false,
+				open: false,
+				hidden: true,
+			});
+			continue;
+		}
 		let open = expanded.contains(&id);
 		let catalog = tree.catalogs.get(db);
 		let detail = match catalog {
@@ -111,6 +149,7 @@ pub fn rows(tree: &Tree<'_>, expanded: &HashSet<String>) -> Vec<Row> {
 			value: String::new(),
 			expandable: true,
 			open,
+			hidden: false,
 		});
 		if open && let Some(c) = catalog {
 			schema_rows(&mut out, c, expanded, db, 1);
@@ -134,6 +173,7 @@ fn schema_rows(out: &mut Vec<Row>, catalog: &Catalog, expanded: &HashSet<String>
 			value: String::new(),
 			expandable: n > 0,
 			open: open && n > 0,
+			hidden: false,
 		});
 		if !(open && n > 0) {
 			continue;
@@ -151,6 +191,7 @@ fn schema_rows(out: &mut Vec<Row>, catalog: &Catalog, expanded: &HashSet<String>
 				value: String::new(),
 				expandable,
 				open: open && expandable,
+				hidden: false,
 			});
 			if !(open && expandable) {
 				continue;
@@ -172,6 +213,7 @@ fn schema_rows(out: &mut Vec<Row>, catalog: &Catalog, expanded: &HashSet<String>
 					value: if c.pk { "PK".to_owned() } else { String::new() },
 					expandable: false,
 					open: false,
+					hidden: false,
 				});
 			}
 			for i in &r.indexes {
@@ -190,6 +232,7 @@ fn schema_rows(out: &mut Vec<Row>, catalog: &Catalog, expanded: &HashSet<String>
 					},
 					expandable: false,
 					open: false,
+					hidden: false,
 				});
 			}
 		}
@@ -227,7 +270,7 @@ mod tests {
 		ids.iter().map(|s| (*s).to_owned()).collect()
 	}
 
-	fn tree(c: Catalog) -> (Vec<String>, HashMap<String, Catalog>) {
+	fn tree(c: Catalog) -> (Vec<Listed>, HashMap<String, Catalog>) {
 		(Vec::new(), HashMap::from([(String::new(), c)]))
 	}
 
@@ -330,7 +373,7 @@ mod tests {
 
 	#[test]
 	fn a_sql_server_connection_starts_at_its_databases_and_loads_one_when_it_opens() {
-		let dbs = vec!["Lego".to_owned(), "Other".to_owned()];
+		let dbs = vec![Listed::shown("Lego"), Listed::shown("Other")];
 		let mut cat = catalog();
 		cat.database = Some("Lego".into());
 		let cats = HashMap::from([("Lego".to_owned(), cat)]);
@@ -358,5 +401,20 @@ mod tests {
 		assert_eq!(labels.last(), Some(&(0, "Other")), "an open database without a catalog shows nothing under it yet");
 		let sets = both.iter().find(|r| r.label == "Sets").unwrap();
 		assert_eq!(sets.target, Target::Relation("Lego".into(), "public".into(), "Sets".into(), RelKind::Table));
+	}
+
+	#[test]
+	fn a_hidden_database_a_console_works_in_is_listed_greyed_and_never_opens() {
+		let dbs = vec![Listed::shown("Lego"), Listed::hidden("Other")];
+		let mut cat = catalog();
+		cat.database = Some("Lego".into());
+		let cats = HashMap::from([("Lego".to_owned(), cat)]);
+		// Even a stale "open" for it (from before it was hidden) shows nothing under it and asks for no catalog.
+		let t = Tree { databases: &dbs, catalogs: &cats, loading: &HashSet::new() };
+		let r = rows(&t, &open(&[&database_id("Other")]));
+		assert_eq!(r.iter().map(|r| (r.depth, r.label.as_str())).collect::<Vec<_>>(), [(0, "Lego"), (0, "Other")]);
+		let other = &r[1];
+		assert_eq!((other.value.as_str(), other.hidden, other.expandable, other.open), ("hidden", true, false, false));
+		assert!(!r[0].hidden);
 	}
 }

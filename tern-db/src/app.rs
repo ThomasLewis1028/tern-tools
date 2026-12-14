@@ -7,6 +7,7 @@
 //! (DEC-027); the one of the active console is `App::link`.
 
 mod card;
+mod choose;
 mod consoles;
 mod link;
 use consoles::Consoles;
@@ -26,7 +27,7 @@ use tern_sdk::ui::{self, Column, Node, TableRow, TextAlign};
 use tern_sdk::wire::feature;
 use tern_sdk::{Font, Input, Key, Options, Surface, SurfaceOptions, Waker, spans};
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, DatabaseName, Scope};
 use crate::completion::{self, Candidate};
 use crate::config::{self, Connection};
 use crate::connui;
@@ -110,6 +111,20 @@ pub enum Msg {
 	ConnManage,
 	/// A message of the add and manage screens.
 	Conn(connui::Msg),
+	/// A message of the databases and schemas checklist.
+	Chooser(choose::ChooserMsg),
+	/// "Choose databases…" in a connection's menu (its id).
+	ChooseDatabases(String),
+	/// "Choose schemas…" in a database's menu (connection, database).
+	ChooseSchemas(String, String),
+	/// "Hide this database" (connection, database).
+	HideDatabase(String, String),
+	/// "Show this database": it is listed only because a console works in it (connection, database).
+	ShowDatabase(String, String),
+	/// "Hide this schema" (connection, database, schema).
+	HideSchema(String, String, String),
+	/// "Edit connection…" in a connection's menu (its id).
+	ConnEdit(String),
 	/// The divider between the sidebar and the work area moved: each pane's share.
 	SideSplit(Vec<f64>),
 	/// A click on a sidebar row of a connection (its id, then the list item).
@@ -454,8 +469,15 @@ struct App {
 	pw_focus: Option<ConnId>,
 	/// The sidebar's share of the window's width.
 	side_share: f64,
-	/// The add and manage screens, while one is showing in place of the window (DEC-029).
+	/// The add, edit and manage screens, while one is showing over the window (DEC-029, DEC-046).
 	conn_ui: Option<connui::Ui>,
+	/// The databases or schemas checklist, while one is open (DEC-044).
+	chooser: Option<choose::Chooser>,
+	/// What the connections file looked like when this window last read or wrote it (modified time and length): a change
+	/// by anyone else is read again (DEC-047).
+	config_sig: Option<(std::time::SystemTime, u64)>,
+	/// When the file was last looked at.
+	config_polled: Instant,
 	/// Tern's own editing in the SQL editor (the default): the mouse places the caret and selects, but the program
 	/// hears of the caret only through `edit` events and never of a selection. Off: the program owns the selection.
 	native: bool,
@@ -489,6 +511,12 @@ struct App {
 	/// Moves the keys after the next render.
 	focus: Option<FocusReq>,
 	quit: bool,
+}
+
+/// A file's modified time and length: what a poll compares to notice that someone else changed it (DEC-047).
+fn file_sig(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+	let m = std::fs::metadata(path).ok()?;
+	Some((m.modified().ok()?, m.len()))
 }
 
 /// The statement tag's first word says whether the schema may have changed.
@@ -535,6 +563,7 @@ impl App {
 				l.was_open = was_open;
 			}
 		}
+		let config_sig = file_sig(&config);
 		let active = consoles.list[consoles.active].conn.clone();
 		let at = links.iter().position(|l| l.id == active).expect("a console belongs to a configured connection");
 		let link = links.remove(at);
@@ -551,6 +580,9 @@ impl App {
 			pw_focus: None,
 			side_share: state.sidebar.unwrap_or(window::DEFAULT_SIDEBAR),
 			conn_ui: None,
+			chooser: None,
+			config_sig,
+			config_polled: Instant::now(),
 			export_path: TextBuf::single_line(),
 			results: Results::default(),
 			error: None,
@@ -776,34 +808,56 @@ impl App {
 			| Event::Page { .. }
 			| Event::Finished(_)
 			| Event::Failed { .. } => self.route_run_event(event),
-			Event::Catalog(asked, result) => {
-				self.link.catalog_loading = false;
-				if let Some(d) = &asked {
-					self.link.db_loading.remove(d);
-				}
-				match result {
-					Ok(c) => {
-						if !c.databases.is_empty() {
-							self.link.databases.clone_from(&c.databases);
+			Event::Databases(result) => match result {
+				Ok(list) => {
+					self.link.server_dbs = list.databases;
+					self.link.catalog_err = None;
+					// What stopped being shown (the "System" toggle, a database dropped on the server) is let go.
+					let shown = self.link.shown_databases();
+					self.link.catalogs.retain(|db, _| shown.contains(db));
+					self.link.scopes.retain(|db, _| shown.contains(db));
+					if self.link.default_database.is_none() && !list.current.is_empty() {
+						// The connection's own database: where a console without one works, open the first time.
+						if self.link.shows_database(&list.current) {
+							self.link.expanded.insert(sidebar::database_id(&list.current));
 						}
-						let key = c.database.clone().unwrap_or_default();
-						if asked.is_none() && !key.is_empty() {
-							// The connection's own database: where a console without one works, open the first time.
-							if self.link.default_database.is_none() {
-								self.link.expanded.insert(sidebar::database_id(&key));
-							}
-							self.link.default_database = Some(key.clone());
-						}
-						self.link.catalogs.insert(key, c);
-						self.link.catalog_err = None;
-						if asked.is_none() {
-							self.load_open_databases();
-						}
-						self.rebuild_side();
+						self.link.default_database = Some(list.current);
 					}
-					Err(e) => self.link.catalog_err = Some(e.message.clone()),
+					self.load_shown();
+					self.chooser_databases_in();
+					self.rebuild_side();
 				}
-			}
+				Err(e) => {
+					self.link.catalog_loading = false;
+					self.link.catalog_err = Some(e.message.clone());
+					if let Some(ch) = self.chooser.as_mut().filter(|c| c.conn == self.link.id) {
+						ch.loading = false;
+						ch.error = Some(e.message.clone());
+					}
+				}
+			},
+			Event::Schemas(database, result) => self.chooser_schemas_in(&database, result),
+			Event::Catalog(asked, result) => match result {
+				Ok(c) => {
+					let key = c.database.clone().or(asked).unwrap_or_default();
+					self.link.db_loading.remove(&key);
+					self.link.catalog_loading = !self.link.db_loading.is_empty();
+					// A database hidden while its catalog was on the way is not kept.
+					if self.link.server_dbs.is_empty() || self.link.shows_database(&key) {
+						self.link.catalogs.insert(key, c);
+					}
+					self.link.catalog_err = None;
+					self.rebuild_side();
+				}
+				Err(e) => {
+					if let Some(d) = &asked {
+						self.link.db_loading.remove(d);
+					}
+					self.link.catalog_loading = !self.link.db_loading.is_empty();
+					self.link.catalog_err = Some(e.message.clone());
+					self.rebuild_side();
+				}
+			},
 			Event::Export(tag, e) => {
 				// The tag names the console and the tab that asked.
 				let (console, tab) = (tag >> 32, tag & 0xffff_ffff);
@@ -815,18 +869,27 @@ impl App {
 		}
 	}
 
-	/// The databases that were open in the sidebar (restored from the window state, or open before a reconnect) read
-	/// their catalogs now that the connection's own is in.
-	fn load_open_databases(&mut self) {
-		let Some(m) = &self.link.meta else { return };
-		for db in self.link.databases.clone() {
-			if self.link.expanded.contains(&sidebar::database_id(&db))
-				&& !self.link.catalogs.contains_key(&db)
-				&& self.link.db_loading.insert(db.clone())
-			{
-				let _ = m.send(MetaCommand::Refresh { system: self.link.show_system, database: Some(db) });
+	/// Reads the catalogs of what the sidebar shows and has not read yet: the connection's own database, and every shown
+	/// database that is open (restored from the window state, or open before a reconnect). A database that is not shown
+	/// is never read; one that is shown and closed waits until it is opened.
+	fn load_shown(&mut self) {
+		for db in self.link.shown_databases() {
+			let wanted = self.link.default_database.as_deref() == Some(db.as_str())
+				|| self.link.expanded.contains(&sidebar::database_id(&db));
+			if wanted && !self.link.catalogs.contains_key(&db) && !self.link.db_loading.contains(&db) {
+				self.request_catalog(&db);
 			}
 		}
+	}
+
+	/// Asks the catalog thread for `database`'s catalog, covering what is chosen for it.
+	fn request_catalog(&mut self, database: &str) {
+		let scope = self.link.scope_of(database);
+		let Some(m) = &self.link.meta else { return };
+		let _ = m.send(MetaCommand::Refresh { scope: scope.clone(), database: Some(database.to_owned()) });
+		self.link.scopes.insert(database.to_owned(), scope);
+		self.link.db_loading.insert(database.to_owned());
+		self.link.catalog_loading = true;
 	}
 
 	/// A statement's events belong to the console that ran it, whichever one is showing now.
@@ -1132,27 +1195,46 @@ impl App {
 	}
 
 	fn rebuild_side(&mut self) {
-		let tree = sidebar::Tree {
-			databases: &self.link.databases,
-			catalogs: &self.link.catalogs,
-			loading: &self.link.db_loading,
-		};
+		// The databases to list, in the server's order: the ones shown, and a hidden one a console works in.
+		let shown = self.link.shown_databases();
+		let mut in_use: Vec<String> = Vec::new();
+		for c in self.consoles.list.iter().filter(|c| c.conn == self.link.id) {
+			if let Some(db) = self.link.database_of(c.database.as_deref())
+				&& !shown.contains(&db)
+				&& !in_use.contains(&db)
+			{
+				in_use.push(db);
+			}
+		}
+		let listed: Vec<sidebar::Listed> = self
+			.link
+			.server_dbs
+			.iter()
+			.filter_map(|d| {
+				if shown.contains(&d.name) {
+					Some(sidebar::Listed::shown(d.name.clone()))
+				} else {
+					in_use.contains(&d.name).then(|| sidebar::Listed::hidden(d.name.clone()))
+				}
+			})
+			.collect();
+		let tree = sidebar::Tree { databases: &listed, catalogs: &self.link.catalogs, loading: &self.link.db_loading };
 		self.link.side_rows = sidebar::rows(&tree, &self.link.expanded);
 		if self.link.side_sel.as_ref().is_some_and(|id| !self.link.side_rows.iter().any(|r| &r.id == id)) {
 			self.link.side_sel = None;
 		}
 	}
 
-	/// Reads every catalog this connection has shown again (the default database's first).
+	/// Reads the databases and every catalog this connection has shown again.
 	fn refresh_catalog(&mut self) {
-		if let Some(m) = &self.link.meta {
-			self.link.catalog_loading = true;
-			let system = self.link.show_system;
-			let _ = m.send(MetaCommand::Refresh { system, database: None });
-			for db in
-				self.link.catalogs.keys().filter(|k| !k.is_empty() && Some(*k) != self.link.default_database.as_ref())
-			{
-				let _ = m.send(MetaCommand::Refresh { system, database: Some(db.clone()) });
+		let Some(m) = &self.link.meta else { return };
+		self.link.catalog_loading = true;
+		let _ = m.send(MetaCommand::Databases);
+		let shown = self.link.shown_databases();
+		let loaded: Vec<String> = self.link.catalogs.keys().filter(|db| shown.contains(db)).cloned().collect();
+		for db in loaded {
+			if !self.link.db_loading.contains(&db) {
+				self.request_catalog(&db);
 			}
 		}
 	}
@@ -1334,6 +1416,38 @@ impl App {
 			Msg::ConnAdd => self.open_conn_ui(connui::Start::Add),
 			Msg::ConnManage => self.open_conn_ui(connui::Start::Manage),
 			Msg::Conn(m) => self.conn_ui_update(m),
+			Msg::Chooser(m) => self.chooser_update(m),
+			Msg::ChooseDatabases(key) => {
+				if let Some(id) = self.conn_by_key(&key) {
+					self.open_database_chooser(&id);
+				}
+			}
+			Msg::ChooseSchemas(key, db) => {
+				if let Some(id) = self.conn_by_key(&key) {
+					self.open_schema_chooser(&id, &db);
+				}
+			}
+			Msg::HideDatabase(key, db) => {
+				if let Some(id) = self.conn_by_key(&key) {
+					self.hide_database(&id, &db);
+				}
+			}
+			Msg::ShowDatabase(key, db) => {
+				if let Some(id) = self.conn_by_key(&key) {
+					self.show_database(&id, &db);
+				}
+			}
+			Msg::HideSchema(key, db, schema) => {
+				if let Some(id) = self.conn_by_key(&key) {
+					self.hide_schema(&id, &db, &schema);
+				}
+			}
+			Msg::ConnEdit(key) => {
+				if let Some(id) = self.conn_by_key(&key) {
+					let name = self.conn_name(&id).to_owned();
+					self.open_conn_ui(connui::Start::Edit(name));
+				}
+			}
 			Msg::SideSelect(key, item) => {
 				if let (Some(id), Some(i)) = (self.conn_by_key(&key), item_index(&item)) {
 					self.side_click(&id, i);
@@ -1934,6 +2048,10 @@ impl App {
 			self.conn_ui_key(key);
 			return;
 		}
+		if self.chooser.is_some() {
+			self.chooser_key(key);
+			return;
+		}
 		self.key(key);
 		self.sync_completion();
 	}
@@ -2170,6 +2288,7 @@ impl App {
 
 	/// Notices that ssh died after a tunnel was up, and ends a flash that ran its course.
 	fn tick(&mut self) {
+		self.poll_config();
 		for l in std::iter::once(&mut self.link).chain(self.others.iter_mut()) {
 			if let Some(t) = &mut l.tunnel
 				&& t.state == TunnelState::Up
@@ -2471,6 +2590,7 @@ mod tests {
 			encrypt: None,
 			trust_server_certificate: None,
 			token_command: None,
+			visibility: crate::config::Visibility::default(),
 		}
 	}
 
@@ -3072,5 +3192,43 @@ mod tests {
 		a.on_event(&id, done());
 		assert_eq!(a.tabs.items.len(), 2);
 		assert!(a.tabs.items[1].meta.messages);
+	}
+
+	#[test]
+	fn the_window_follows_the_connections_file_when_someone_else_changes_it() {
+		let mut a = app();
+		let name = a.link.conn.name.clone();
+		crate::connedit::append(&a.config, &conn(&name)).unwrap();
+		let poll = |a: &mut App| {
+			a.config_polled = Instant::now() - Duration::from_secs(5);
+			a.poll_config();
+		};
+		poll(&mut a);
+		assert!(a.notice.is_none() && a.links().len() == 1, "a file that is new to the window is read, and it matches");
+		// A choice of databases made in another window or an editor reaches this connection without ending its login.
+		a.link.phase = Phase::Ready;
+		crate::connedit::set_visibility(
+			&a.config,
+			&name,
+			&crate::config::Visibility { databases: Some(vec!["x".to_owned()]), ..Default::default() },
+		)
+		.unwrap();
+		poll(&mut a);
+		assert_eq!(a.link.conn.visibility.databases, Some(vec!["x".to_owned()]));
+		assert_eq!(a.link.phase, Phase::Ready, "only what is shown changed: the connection stays as it is");
+		assert!(a.notice.is_none(), "{:?}", a.notice);
+		// A connection added elsewhere appears in the sidebar.
+		crate::connedit::append(&a.config, &conn("second")).unwrap();
+		poll(&mut a);
+		assert_eq!(a.links().len(), 2);
+		// A file with no connection in it is said once and does not end the window.
+		std::fs::write(&a.config, "# emptied\n").unwrap();
+		poll(&mut a);
+		assert!(!a.quit && a.links().len() == 2);
+		assert!(a.notice.as_deref().is_some_and(|n| n.contains("no connections")), "{:?}", a.notice);
+		// Looking again at a file that did not change reads nothing.
+		a.notice = None;
+		poll(&mut a);
+		assert!(a.notice.is_none());
 	}
 }

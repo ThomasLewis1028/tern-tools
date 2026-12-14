@@ -124,6 +124,13 @@ The manage view lists the connections with where they are, the database and user
 edits, `d` duplicates (as `name copy`), `x` deletes after a confirmation (its block goes, the rest of the file stays),
 `t` tests (with a stored password; one that needs typing is said so), `o` opens in the same pane.
 
+**The form** asks for the required fields first (marked `*`, per server type and login) and folds everything with a default
+under **More options** (`alt+m`): port, container, TLS, instance, encryption, token command (DEC-045). **Save** and **Test** name what is
+missing next to the fields. In the window the + button, **Manage** and a connection's **Edit connection…** open the form as an overlay
+over the window (Escape closes it, DEC-046); from the palette the plugin floats `tern-db add --popup` / `connections --popup` over the
+focused pane and closes it when you are done (DEC-047). Every open window notices a change to `connections.toml` made anywhere
+and shows it within a second.
+
 The hand-written file below stays the reference for every field. Plain `tern-db add` and `tern-db connections` work
 without a valid configuration (the manage view shows what is wrong); `$TERN_DB_SSH_CONFIG` points them at another ssh
 configuration than `~/.ssh/config`.
@@ -155,6 +162,29 @@ tern-db list --json         # an array; each entry also has "config", the file i
 tern-db                     # the window with every connection, in a Tern pane
 tern-db open 'inventory (db1)'  # the same, with that connection expanded and connected
 ```
+
+### Choosing which databases and schemas show
+
+Right-click a connection for **Choose databases…** (a checklist of every database on the server, listed without reading any
+catalog; All, None, and Show system databases on SQL Server), **Refresh**, **Disconnect**/**Connect** and **Edit connection…**.
+Right-click a database for **Choose schemas…** and **Hide this database**, a schema for **Hide this schema**. The choice is stored in the
+connection's block (DEC-044), and what is not chosen is never read, so completion offers only what shows:
+
+```toml
+databases = ["CRM", "Accounting"]   # absent: every database but master, tempdb, model and msdb
+
+[connection.schemas]
+CRM = ["dbo"]                       # no entry: every schema but the engine's own
+```
+
+A console bound to a hidden database keeps working; the database stays on the list, greyed and marked "hidden", while one is open.
+Limits worth knowing:
+
+- Rows of a very long sidebar list (over 200 rows) are virtual in Tern and have no right-click menu of their own.
+- **Choose databases…** needs a live connection (the list comes from the server); before that the entry reads "Connect first".
+- The form popups opened from the command palette are floating panes. Tern clamps a float to a share of the frame, so the 60% by
+  70% the plugin asks for may come out somewhat different (about 70% by 66% was seen); the pane closes itself when tern-db ends.
+- When there is no focused pane to float over (or it is itself a float), the popup opens as a new tab instead, and closes the same way.
 
 ### Databases, schemas and names
 

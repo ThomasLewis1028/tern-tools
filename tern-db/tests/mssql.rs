@@ -13,6 +13,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
+use tern_db::catalog::Scope;
 use tern_db::config::{Auth, Connection, Encrypt, Kind, SslMode};
 use tern_db::dialect::Dialect;
 use tern_db::driver::{
@@ -43,6 +44,7 @@ fn conn(read_only: bool) -> Connection {
 		encrypt: Some(Encrypt::Required),
 		trust_server_certificate: Some(true),
 		token_command: None,
+		visibility: tern_db::config::Visibility::default(),
 	}
 }
 
@@ -184,14 +186,12 @@ fn the_connection_test_lists_the_user_databases() {
 
 #[test]
 #[ignore = "needs a SQL Server: see the module docs"]
-fn sql_auth_connects_and_the_catalog_has_a_databases_level() {
+fn sql_auth_connects_and_the_server_lists_its_databases() {
 	let mut d = rw();
 	assert!(d.server_version().starts_with("SQL Server 16."), "{}", d.server_version());
-	let cat = d.load_catalog(Some("TdbTest"), false).expect("catalog");
+	let cat = d.load_catalog(Some("TdbTest"), &Scope::user()).expect("catalog");
 	assert_eq!(cat.dialect, Dialect::TSql);
 	assert_eq!(cat.database.as_deref(), Some("TdbTest"));
-	assert!(cat.databases.contains(&"TdbTest".to_owned()), "{:?}", cat.databases);
-	assert!(!cat.databases.contains(&"master".to_owned()), "system databases are hidden by default");
 	assert_eq!(cat.search_path, ["dbo"]);
 	let (_, sets) = cat.find(Some("dbo"), "sets").expect("names are case-insensitive");
 	assert_eq!(sets.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["SetNum", "Name", "Year"]);
@@ -202,12 +202,53 @@ fn sql_auth_connects_and_the_catalog_has_a_databases_level() {
 		"Sets",
 		"PascalCase on the default schema needs neither brackets nor schema"
 	);
-	let with_system = d.load_catalog(Some("TdbTest"), true).expect("catalog with system");
-	assert!(with_system.databases.contains(&"master".to_owned()));
+	let with_system = d.load_catalog(Some("TdbTest"), &Scope::system()).expect("catalog with system");
 	assert!(with_system.schemas.iter().any(|s| s.name == "sys" && s.system));
+	// The databases are listed on their own, with the engine's own marked, and no catalog is read for it.
+	let list = d.list_databases().expect("the listing");
+	let find = |n: &str| list.databases.iter().find(|d| d.name == n).map(|d| d.system);
+	assert_eq!(find("TdbTest"), Some(false), "{list:?}");
+	assert_eq!(find("master"), Some(true), "{list:?}");
+	assert_eq!(find("tempdb"), Some(true));
+	assert_eq!(list.current, "TdbTest", "the database the session is in");
 	// Another database through the same connection.
-	let master = d.load_catalog(Some("master"), false).expect("master catalog");
+	let master = d.load_catalog(Some("master"), &Scope::user()).expect("master catalog");
 	assert_eq!(master.database.as_deref(), Some("master"));
+}
+
+#[test]
+#[ignore = "needs a SQL Server: see the module docs"]
+fn a_scoped_read_covers_only_the_schemas_named_and_the_listing_marks_the_engines_own() {
+	let mut d = rw();
+	for sql in [
+		"IF SCHEMA_ID('tdbs_a') IS NULL EXEC('CREATE SCHEMA tdbs_a')",
+		"IF SCHEMA_ID('tdbs_b') IS NULL EXEC('CREATE SCHEMA tdbs_b')",
+		"IF OBJECT_ID('tdbs_a.One') IS NULL CREATE TABLE tdbs_a.One (Id int NOT NULL PRIMARY KEY, Note nvarchar(20))",
+		"IF OBJECT_ID('tdbs_b.Two') IS NULL CREATE TABLE tdbs_b.Two (Id int NOT NULL PRIMARY KEY)",
+	] {
+		exec(d.as_mut(), sql);
+	}
+	let listed = d.list_schemas(Some("TdbTest")).expect("the schemas");
+	let find = |n: &str| listed.iter().find(|s| s.name == n).map(|s| s.system);
+	assert_eq!(
+		(find("tdbs_a"), find("dbo"), find("sys"), find("INFORMATION_SCHEMA")),
+		(Some(false), Some(false), Some(true), Some(true))
+	);
+	assert_eq!(find("db_owner"), None, "the fixed database roles are not schemas to choose");
+	let cat = d.load_catalog(Some("TdbTest"), &Scope::only(vec!["tdbs_b".to_owned()])).expect("scoped");
+	assert_eq!(cat.schemas.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["tdbs_b"]);
+	assert_eq!(cat.schemas[0].relations.len(), 1);
+	assert!(cat.schemas[0].relations[0].columns.iter().any(|c| c.name == "Id" && c.pk));
+	let two = d
+		.load_catalog(Some("TdbTest"), &Scope::only(vec!["tdbs_a".to_owned(), "dbo".to_owned()]))
+		.expect("scoped to two");
+	let names: Vec<&str> = two.schemas.iter().map(|s| s.name.as_str()).collect();
+	assert_eq!(names, ["dbo", "tdbs_a"]);
+	assert!(two.schemas.iter().all(|s| !s.relations.iter().any(|r| r.name == "Two")), "tdbs_b was not read");
+	let odd = d.load_catalog(Some("TdbTest"), &Scope::only(vec!["x'; drop table y; --".to_owned()])).expect("odd");
+	assert!(odd.schemas.is_empty());
+	let sys = d.load_catalog(Some("TdbTest"), &Scope::only(vec!["sys".to_owned()])).expect("a system schema");
+	assert_eq!(sys.schemas.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["sys"]);
 }
 
 #[test]

@@ -6,6 +6,7 @@
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
+use tern_db::catalog::Scope;
 use tern_db::config::{Auth, Connection, Encrypt, Kind, SslMode};
 use tern_db::driver::{Driver, Follow, Page, Remote, Request, Shape, Sink, Target};
 use tern_db::meta::{self, MetaCommand};
@@ -34,6 +35,7 @@ fn postgres() -> Remote {
 		encrypt: None,
 		trust_server_certificate: None,
 		token_command: None,
+		visibility: tern_db::config::Visibility::default(),
 	};
 	Remote { target: Target::new(connection, None), password: Some(env("TERN_DB_TEST_PASSWORD", "secret")) }
 }
@@ -55,6 +57,7 @@ fn mssql() -> Remote {
 		encrypt: Some(Encrypt::Required),
 		trust_server_certificate: Some(true),
 		token_command: None,
+		visibility: tern_db::config::Visibility::default(),
 	};
 	Remote {
 		target: Target::new(connection, None),
@@ -77,11 +80,19 @@ fn scalar(d: &mut dyn Driver, sql: &str) -> i64 {
 	one.0
 }
 
+/// Waits for the catalog thread's next answer: the listing of databases (what it does at start) or a catalog.
 fn next_catalog(rx: &Receiver<Event>) {
 	loop {
-		if let Event::Catalog(_, result) = rx.recv_timeout(Duration::from_secs(30)).expect("the catalog answers") {
-			result.expect("a catalog");
-			return;
+		match rx.recv_timeout(Duration::from_secs(30)).expect("the catalog answers") {
+			Event::Catalog(_, result) => {
+				result.expect("a catalog");
+				return;
+			}
+			Event::Databases(result) => {
+				result.expect("a listing");
+				return;
+			}
+			_ => {}
 		}
 	}
 }
@@ -99,7 +110,7 @@ fn run(remote: Remote, count_sql: &str) {
 	std::thread::sleep(IDLE + Duration::from_secs(2));
 	assert_eq!(scalar(observer.as_mut(), count_sql), 1, "the catalog let its session go when it was idle");
 	// A refresh connects again and reports as before, then lets go again.
-	commands.send(MetaCommand::Refresh { system: false, database: None }).unwrap();
+	commands.send(MetaCommand::Refresh { scope: Scope::user(), database: None }).unwrap();
 	next_catalog(&rx);
 	assert_eq!(scalar(observer.as_mut(), count_sql), 2, "during a refresh");
 	std::thread::sleep(IDLE + Duration::from_secs(2));
@@ -161,7 +172,7 @@ fn postgres_catalog_sessions_go_idle_one_database_at_a_time() {
 	let (tx, rx) = channel();
 	let commands = meta::spawn_with(remote, tx, None, IDLE);
 	next_catalog(&rx);
-	commands.send(MetaCommand::Refresh { system: false, database: Some(b.clone()) }).unwrap();
+	commands.send(MetaCommand::Refresh { scope: Scope::user(), database: Some(b.clone()) }).unwrap();
 	next_catalog(&rx);
 	assert_eq!(
 		(sessions_in(observer.as_mut(), &a), sessions_in(observer.as_mut(), &b)),
@@ -171,7 +182,7 @@ fn postgres_catalog_sessions_go_idle_one_database_at_a_time() {
 	// `a` is read again (by name this time: it is the same session as the connection's own) while `b` is left alone:
 	// only `b` goes idle.
 	std::thread::sleep(Duration::from_millis(1200));
-	commands.send(MetaCommand::Refresh { system: false, database: Some(a.clone()) }).unwrap();
+	commands.send(MetaCommand::Refresh { scope: Scope::user(), database: Some(a.clone()) }).unwrap();
 	next_catalog(&rx);
 	std::thread::sleep(Duration::from_millis(1300));
 	assert_eq!(sessions_in(observer.as_mut(), &b), 0, "the database nobody asked for again lets its session go");

@@ -36,6 +36,7 @@ fn target(read_only: bool) -> Target {
 			encrypt: None,
 			trust_server_certificate: None,
 			token_command: None,
+			visibility: tern_db::config::Visibility::default(),
 		},
 		via: None,
 		database: None,
@@ -319,7 +320,7 @@ fn tls_is_negotiated_for_prefer_and_require_and_refused_for_disable() {
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use tern_db::catalog::RelKind;
+use tern_db::catalog::{RelKind, Scope};
 use tern_db::driver::Remote;
 use tern_db::export::{self, ExportEvent};
 use tern_db::worker::{self, Command, DISPLAY_CAP, Event};
@@ -365,7 +366,7 @@ fn drop_fixture(d: &mut dyn driver::Driver, s: &str) {
 fn the_catalog_lists_schemas_relations_columns_and_indexes() {
 	let mut d = open(false);
 	fixture(d.as_mut(), "tdbc");
-	let cat = d.load_catalog(None, false).expect("catalog");
+	let cat = d.load_catalog(None, &Scope::user()).expect("catalog");
 	assert!(cat.schemas.iter().all(|s| !s.system), "system schemas are hidden by default");
 	assert_eq!(cat.search_path, ["public"], "the search path is what the server resolves names with");
 	let a = cat.schemas.iter().find(|s| s.name == "tdbc_a").expect("schema a");
@@ -390,10 +391,37 @@ fn the_catalog_lists_schemas_relations_columns_and_indexes() {
 	assert!(loose.columns.iter().all(|c| !c.pk) && loose.indexes.is_empty(), "no primary key");
 	let big = b.relations.iter().find(|r| r.name == "big").unwrap();
 	assert_eq!(big.columns.iter().filter(|c| c.pk).map(|c| c.name.as_str()).collect::<Vec<_>>(), ["id"]);
-	let with_system = d.load_catalog(None, true).expect("catalog with system");
+	let with_system = d.load_catalog(None, &Scope::system()).expect("catalog with system");
 	assert!(with_system.schemas.iter().any(|s| s.name == "pg_catalog" && s.system));
 	assert!(with_system.schemas.iter().any(|s| s.name == "information_schema" && s.system));
 	drop_fixture(d.as_mut(), "tdbc");
+}
+
+#[test]
+#[ignore = "needs a PostgreSQL: see the module docs"]
+fn a_scoped_read_covers_only_the_schemas_named_and_the_listing_marks_the_engines_own() {
+	let mut d = open(false);
+	fixture(d.as_mut(), "tdbs");
+	let listed = d.list_schemas(None).expect("the schemas");
+	let find = |n: &str| listed.iter().find(|s| s.name == n).map(|s| s.system);
+	assert_eq!(find("tdbs_a"), Some(false));
+	assert_eq!(find("tdbs_b"), Some(false));
+	assert_eq!(find("pg_catalog"), Some(true));
+	assert_eq!(find("information_schema"), Some(true));
+	assert_eq!(find("pg_toast"), None, "toast and temporary schemas are never listed");
+	let cat = d.load_catalog(None, &Scope::only(vec!["tdbs_b".to_owned()])).expect("a scoped catalog");
+	let names: Vec<&str> = cat.schemas.iter().map(|s| s.name.as_str()).collect();
+	assert_eq!(names, ["tdbs_b"], "the schemas outside the scope are not read");
+	let b = &cat.schemas[0];
+	assert!(b.relations.iter().any(|r| r.name == "big" && !r.columns.is_empty()), "what is in scope is read whole");
+	// A scope can name the engine's own schemas.
+	let sys = d.load_catalog(None, &Scope::only(vec!["pg_catalog".to_owned()])).expect("a system schema");
+	assert_eq!(sys.schemas.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["pg_catalog"]);
+	assert!(sys.schemas[0].relations.iter().any(|r| r.name == "pg_class"));
+	// A name with a quote in it is a name, not SQL.
+	let odd = d.load_catalog(None, &Scope::only(vec!["x'; drop table y; --".to_owned()])).expect("an odd name");
+	assert!(odd.schemas.is_empty());
+	drop_fixture(d.as_mut(), "tdbs");
 }
 
 /// Counts the records of a CSV text (a newline inside quotes does not end one).

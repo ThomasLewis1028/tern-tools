@@ -62,8 +62,14 @@ impl App {
 		}
 		dock.push(self.legend().into());
 		let mut view = View::new().main(main).dock(ui::col().key("dock").children(dock));
-		if let Some(l) = layer {
-			view = view.layer(ui::col().child(l));
+		// Over everything: completion, then the checklist, then the add, edit or manage screen (all modal but the first).
+		let mut over: Vec<Node<Msg>> = layer.into_iter().collect();
+		over.extend(self.chooser_overlay());
+		if let Some(ui) = &self.conn_ui {
+			over.push(ui.overlay());
+		}
+		if !over.is_empty() {
+			view = view.layer(ui::col().children(over));
 		}
 		view
 	}
