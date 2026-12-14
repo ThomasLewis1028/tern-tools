@@ -20,6 +20,21 @@ pub fn detect() -> bool {
 	is_wsl(std::env::var("TERN_DB_WSL").ok().as_deref(), std::env::var("WSL_DISTRO_NAME").ok().as_deref(), interop)
 }
 
+/// `cmd.spawn()`, retried briefly on Linux's ETXTBSY: an executable written a moment ago stays "busy" while a process
+/// forked meanwhile by another thread still holds its write handle (the stub helpers in the tests hit this).
+pub fn spawn(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+	let mut tries = 0;
+	loop {
+		match cmd.spawn() {
+			Err(e) if cfg!(target_os = "linux") && e.raw_os_error() == Some(26) && tries < 20 => {
+				tries += 1;
+				std::thread::sleep(std::time::Duration::from_millis(10));
+			}
+			r => return r,
+		}
+	}
+}
+
 /// The Windows `tern-db.exe` to ask for what only Windows can do: `TERN_DB_WINDOWS_HELPER` (a /mnt/c path, set by the
 /// Tern plugin), else `tern-db.exe` on PATH (WSL appends the Windows PATH). `Err` says why there is none.
 pub fn windows_helper() -> Result<OsString, String> {

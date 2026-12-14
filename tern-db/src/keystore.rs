@@ -115,10 +115,10 @@ impl WindowsHelper {
 		if let Some(cwd) = &self.cwd {
 			cmd.current_dir(cwd);
 		}
-		let mut child =
-			cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| {
-				StoreError::unavailable(format!("the Windows tern-db.exe ({name}) could not be started: {e}"))
-			})?;
+		cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+		let mut child = crate::wsl::spawn(&mut cmd).map_err(|e| {
+			StoreError::unavailable(format!("the Windows tern-db.exe ({name}) could not be started: {e}"))
+		})?;
 		// The password goes in through stdin and the pipe is closed, so the helper sees the end of it.
 		if let Some(mut pipe) = child.stdin.take() {
 			let payload = stdin.unwrap_or_default().to_owned();

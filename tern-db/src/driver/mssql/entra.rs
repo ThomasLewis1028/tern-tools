@@ -224,7 +224,8 @@ fn local_az(tools: &Tools) -> Result<String, String> {
 }
 
 fn run(mut cmd: Command, program: &OsStr) -> Result<std::process::Output, String> {
-	cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).output().map_err(|e| {
+	cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+	crate::wsl::spawn(&mut cmd).and_then(|c| c.wait_with_output()).map_err(|e| {
 		if e.kind() == std::io::ErrorKind::NotFound {
 			format!("`{}` was not found", program.to_string_lossy())
 		} else {
@@ -268,7 +269,8 @@ fn shell(command: &str) -> Command {
 /// command's own stderr, verbatim, and says what to do.
 fn run_command(command: &str) -> Result<Login, String> {
 	let mut cmd = shell(command);
-	let out = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).output().map_err(|e| {
+	cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+	let out = crate::wsl::spawn(&mut cmd).and_then(|c| c.wait_with_output()).map_err(|e| {
 		format!("Could not run the Entra token command `{command}`: {e}. Install the Azure CLI and run `az login`.")
 	})?;
 	let stderr = String::from_utf8_lossy(&out.stderr);
