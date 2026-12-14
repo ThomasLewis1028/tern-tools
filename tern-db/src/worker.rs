@@ -82,6 +82,9 @@ pub enum Event {
 	},
 	/// Something worth showing that is not an error of the statement.
 	Notice(String),
+	/// The password the person asked to remember could not be stored in the keyring; the connection works, and the
+	/// next one will ask again. The reason, for the connection's card.
+	KeyringFailed(String),
 	/// Connected.
 	Connected {
 		/// `PostgreSQL 17.2`.
@@ -250,6 +253,7 @@ impl Worker {
 							}
 							Err(e) => {
 								self.send(Event::Notice(format!("could not store the password in the keyring: {e}")));
+								self.send(Event::KeyringFailed(e.to_string()));
 							}
 						}
 					}

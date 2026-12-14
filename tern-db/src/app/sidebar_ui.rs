@@ -295,6 +295,14 @@ impl App {
 		let mut body = body.child(
 			ui::row().key("head").justify("between").align("center").child(ui::text(summary).key("sum")).child(tools),
 		);
+		if let Some(why) = &l.keyring_failed {
+			body = body.child(
+				ui::text(spans![
+					ui::span(format!("The password was not stored in the keyring: {why}")).style("warning")
+				])
+				.key("keyring"),
+			);
+		}
 		if !l.catalogs.is_empty() {
 			let (k1, k2) = (key.to_owned(), key.to_owned());
 			let mut list = ui::list()

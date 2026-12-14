@@ -210,8 +210,13 @@ In this order, first hit wins:
    readable by group or others is ignored, as libpq does.
 2. The Secret Service keyring (GNOME Keyring, KWallet), entry `tern-db` / `user@host:port/database`.
 3. A prompt in the pane. The field is a Tern `secret` input: dots, never the text. Tick "Remember in keyring" to
-   store it once it works. A refused password is asked for again. With no keyring (no D-Bus session bus, as in a WSL distro
-   without a desktop session) the keyring is not consulted, the prompt says so and the switch is not shown.
+   store it once it works. A refused password is asked for again. With no keyring the keyring is not consulted, the prompt
+   says so and the switch is not shown. On Linux that is a distro with no D-Bus session bus, and one with a session bus that
+   has no Secret Service (WSLg always has the bus): tern-db asks the bus daemon whether `org.freedesktop.secrets` has an owner
+   or can be started (never the Secret Service itself, so there is no unlock prompt). To get one in WSL:
+   `sudo apt install gnome-keyring`; its first use asks you to create the keyring, and it must be unlocked again after each
+   WSL restart. When a password you asked to remember cannot be stored anyway, the connection still opens, and its card in
+   the sidebar says why.
 
 The password is never written to a file or a log. The prompt sends it over the pane's own TSP link once;
 `TERN_TSP_RECORD` records that link, so do not record a session that prompts.

@@ -735,6 +735,7 @@ impl App {
 				}
 			}
 			Event::Notice(text) => self.notice = Some(text),
+			Event::KeyringFailed(why) => self.link.keyring_failed = Some(why),
 			Event::Connected { version, canceller, remote } => {
 				if self.link.version.is_some() {
 					self.notice = Some("reconnected".to_owned());

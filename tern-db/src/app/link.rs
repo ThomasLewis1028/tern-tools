@@ -66,6 +66,8 @@ pub(super) struct Link {
 	// The login.
 	pub password: TextBuf,
 	pub remember: bool,
+	/// Why the password the person asked to remember was not stored; shown in the card until it disconnects.
+	pub keyring_failed: Option<String>,
 	// The sidebar.
 	/// The catalogs read so far, by database; `""` for an engine with one database per connection.
 	pub catalogs: HashMap<String, Catalog>,
@@ -118,6 +120,7 @@ impl Link {
 			split,
 			password: TextBuf::single_line(),
 			remember: false,
+			keyring_failed: None,
 			catalogs: HashMap::new(),
 			databases: Vec::new(),
 			default_database: None,
@@ -213,6 +216,7 @@ impl Link {
 		self.run_console = None;
 		self.cursor_console = None;
 		self.password.clear();
+		self.keyring_failed = None;
 		self.run_on_connect = None;
 		self.catalogs.clear();
 		self.databases.clear();

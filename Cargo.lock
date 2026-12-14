@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "tern-db"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "clap",
  "dirs",
@@ -1733,6 +1733,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "windows-sys 0.61.2",
+ "zbus",
 ]
 
 [[package]]

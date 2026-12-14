@@ -1,6 +1,6 @@
 [package]
 name = "tern-db"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 description = "A database client for Tern, drawn through the Tern Surface Protocol"
 license = "MIT"
@@ -27,6 +27,11 @@ thiserror = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# The D-Bus crate the keyring's Secret Service store already uses (same lock entry, same features): the session bus
+# daemon is asked whether anything provides org.freedesktop.secrets (DEC-043).
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [target.'cfg(windows)'.dependencies]
 dirs = "6"

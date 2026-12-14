@@ -201,7 +201,7 @@ impl Live {
 					.send(Command::Password { password: env("TERN_DB_TEST_PASSWORD", "secret"), remember: false })
 					.unwrap(),
 				Event::Connected { canceller, .. } => break canceller,
-				Event::Tunnel(_) | Event::TunnelWatch(_) | Event::Notice(_) => {}
+				Event::Tunnel(_) | Event::TunnelWatch(_) | Event::Notice(_) | Event::KeyringFailed(_) => {}
 				_ => panic!("unexpected event"),
 			}
 		};

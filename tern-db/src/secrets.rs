@@ -176,18 +176,72 @@ fn too_open(_: &std::path::Path) -> bool {
 }
 
 /// Why the keyring cannot work here, or `None` when it may. On Linux the keyring is the Secret Service on the D-Bus session
-/// bus; a WSL distro without a desktop session has none, and then no password can be stored and none will be found. The
-/// check only looks for the bus (no connection, so no unlock prompt): a bus without a Secret Service still fails at use,
-/// which every caller already survives.
+/// bus. Two things are missing in practice: no bus at all (a WSL distro without WSLg), and a bus that nothing serves
+/// `org.freedesktop.secrets` on (WSLg: the bus is there, gnome-keyring is not installed). Both are told apart from a
+/// working keyring by asking the bus daemon, never the Secret Service, so there is no unlock prompt: the name is owned,
+/// or the daemon can start something that will own it. Asked once.
 pub fn keyring_unavailable() -> Option<&'static str> {
 	static WHY: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
 	*WHY.get_or_init(|| {
 		if session_bus_missing(std::env::var_os("DBUS_SESSION_BUS_ADDRESS").as_deref(), runtime_dir().as_deref()) {
 			Some("there is no Secret Service here (no D-Bus session bus)")
 		} else {
-			None
+			secret_service_verdict(ask_bus())
 		}
 	})
+}
+
+/// What the session bus daemon said about `org.freedesktop.secrets`.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BusAnswer {
+	/// Something owns the name: a Secret Service is running.
+	Owned,
+	/// Nothing owns it but the daemon can start a service that will.
+	Activatable,
+	/// Neither: no Secret Service can appear on this bus.
+	Neither,
+	/// The bus did not connect or did not answer.
+	NoBus,
+}
+
+/// Whether the keyring can work given what the bus daemon said, as the reason it cannot.
+fn secret_service_verdict(answer: BusAnswer) -> Option<&'static str> {
+	match answer {
+		BusAnswer::Owned | BusAnswer::Activatable => None,
+		BusAnswer::Neither | BusAnswer::NoBus => Some("there is no Secret Service on the D-Bus session bus"),
+	}
+}
+
+/// Asks the session bus daemon `NameHasOwner` and `ListActivatableNames` for `org.freedesktop.secrets`. Runs on a thread
+/// that is given a few seconds, so a bus that accepts the connection and never answers cannot hold the caller.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn ask_bus() -> BusAnswer {
+	const NAME: &str = "org.freedesktop.secrets";
+	fn ask() -> zbus::Result<BusAnswer> {
+		let bus = zbus::blocking::Connection::session()?;
+		let daemon = zbus::blocking::fdo::DBusProxy::new(&bus)?;
+		let name = zbus::names::BusName::try_from(NAME)?;
+		if daemon.name_has_owner(name)? {
+			return Ok(BusAnswer::Owned);
+		}
+		Ok(if daemon.list_activatable_names()?.iter().any(|n| n.as_str() == NAME) {
+			BusAnswer::Activatable
+		} else {
+			BusAnswer::Neither
+		})
+	}
+	let (tx, rx) = std::sync::mpsc::channel();
+	std::thread::spawn(move || {
+		let _ = tx.send(ask().unwrap_or(BusAnswer::NoBus));
+	});
+	rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(BusAnswer::NoBus)
+}
+
+/// macOS and Windows have their own keyrings and no bus to ask.
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn ask_bus() -> BusAnswer {
+	BusAnswer::Owned
 }
 
 /// `$XDG_RUNTIME_DIR`, else `/run/user/<euid>`: where zbus looks for the session bus when no address is set.
@@ -335,6 +389,94 @@ mod tests {
 		assert!(found.password.is_none());
 		assert!(found.notes.is_empty(), "{:?}", found.notes);
 		assert!(keyring_set(&conn("localhost", 5432, "klods", "nobody"), "x").is_err());
+	}
+
+	#[test]
+	fn a_secret_service_is_a_name_owner_or_an_activatable_one() {
+		assert_eq!(secret_service_verdict(BusAnswer::Owned), None);
+		assert_eq!(secret_service_verdict(BusAnswer::Activatable), None);
+		let why = Some("there is no Secret Service on the D-Bus session bus");
+		assert_eq!(secret_service_verdict(BusAnswer::Neither), why);
+		assert_eq!(secret_service_verdict(BusAnswer::NoBus), why);
+	}
+
+	/// Runs a private `dbus-daemon` (with `service_files` as its activatable services), then the test binary on `child`
+	/// with that bus as the session bus; `child` compares `ask_bus()` with `TERN_DB_TEST_EXPECT`. `None` for a bus
+	/// address nothing listens on. Skipped where there is no `dbus-daemon`.
+	#[cfg(all(unix, not(target_os = "macos")))]
+	fn against_a_bus(child: &str, expect: &str, daemon: bool, service_files: &[(&str, &str)]) {
+		let dir = std::env::temp_dir().join(format!("tern-db-bus-{}-{expect}", std::process::id()));
+		let services = dir.join("services");
+		std::fs::create_dir_all(&services).unwrap();
+		for (name, text) in service_files {
+			std::fs::write(services.join(name), text).unwrap();
+		}
+		let socket = dir.join("bus");
+		let mut bus = None;
+		if daemon {
+			let conf = dir.join("bus.conf");
+			std::fs::write(
+				&conf,
+				format!(
+					"<busconfig><type>session</type><listen>unix:path={}</listen><auth>EXTERNAL</auth>\
+					 <servicedir>{}</servicedir><policy context=\"default\"><allow send_destination=\"*\"/>\
+					 <allow receive_sender=\"*\"/><allow own=\"*\"/></policy></busconfig>",
+					socket.display(),
+					services.display()
+				),
+			)
+			.unwrap();
+			let Ok(spawned) = std::process::Command::new("dbus-daemon")
+				.arg(format!("--config-file={}", conf.display()))
+				.arg("--nofork")
+				.stdout(std::process::Stdio::null())
+				.stderr(std::process::Stdio::null())
+				.spawn()
+			else {
+				let _ = std::fs::remove_dir_all(&dir);
+				return;
+			};
+			bus = Some(spawned);
+			let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+			while !socket.exists() && std::time::Instant::now() < until {
+				std::thread::sleep(std::time::Duration::from_millis(20));
+			}
+		}
+		let status = std::process::Command::new(std::env::current_exe().unwrap())
+			.args(["--exact", child, "--nocapture", "--test-threads=1"])
+			.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", socket.display()))
+			.env("TERN_DB_TEST_EXPECT", expect)
+			.status()
+			.unwrap();
+		if let Some(mut b) = bus {
+			let _ = b.kill();
+			let _ = b.wait();
+		}
+		let _ = std::fs::remove_dir_all(&dir);
+		assert!(status.success(), "{child} failed against a bus expecting {expect}");
+	}
+
+	#[test]
+	#[cfg(all(unix, not(target_os = "macos")))]
+	fn the_bus_daemon_tells_activatable_from_absent_from_unreachable() {
+		const CHILD: &str = "secrets::tests::the_bus_daemon_tells_activatable_from_absent_from_unreachable";
+		let Some(expect) = std::env::var_os("TERN_DB_TEST_EXPECT") else {
+			against_a_bus(CHILD, "Neither", true, &[]);
+			against_a_bus(
+				CHILD,
+				"Activatable",
+				true,
+				&[(
+					"org.freedesktop.secrets.service",
+					"[D-BUS Service]\nName=org.freedesktop.secrets\nExec=/bin/true\n",
+				)],
+			);
+			against_a_bus(CHILD, "NoBus", false, &[]);
+			return;
+		};
+		let got = format!("{:?}", ask_bus());
+		assert_eq!(got, expect.to_str().unwrap());
+		assert_eq!(keyring_unavailable().is_none(), got == "Activatable");
 	}
 
 	#[test]

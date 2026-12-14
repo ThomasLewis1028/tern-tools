@@ -503,7 +503,7 @@ fn the_worker_stops_at_the_display_cap_and_a_next_statement_still_runs() {
 				.send(Command::Password { password: env("TERN_DB_TEST_PASSWORD", "secret"), remember: false })
 				.unwrap(),
 			Event::Connected { .. } => break,
-			Event::Tunnel(_) | Event::TunnelWatch(_) | Event::Notice(_) => {}
+			Event::Tunnel(_) | Event::TunnelWatch(_) | Event::Notice(_) | Event::KeyringFailed(_) => {}
 			_ => panic!("unexpected event"),
 		}
 	}
