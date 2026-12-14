@@ -95,6 +95,8 @@ pub enum Event {
 	Connected {
 		/// `PostgreSQL 17.2`.
 		version: String,
+		/// Whose Entra token logged in, when one did: "Signed in as tlewis2@company.com via Windows Azure CLI".
+		identity: Option<String>,
 		/// Cancels the running statement, on whichever session it runs.
 		canceller: Arc<dyn Canceller>,
 		/// What it takes to open more connections to this database.
@@ -264,10 +266,11 @@ impl Worker {
 						}
 					}
 					let version = driver.server_version().to_owned();
+					let identity = driver.identity().map(str::to_owned);
 					self.cancel.set(driver.canceller());
 					let canceller: Arc<dyn Canceller> = Arc::clone(&self.cancel) as Arc<dyn Canceller>;
 					let remote = Remote { target, password: password.map(|(p, _)| p) };
-					self.send(Event::Connected { version, canceller, remote: remote.clone() });
+					self.send(Event::Connected { version, identity, canceller, remote: remote.clone() });
 					return Some(Sessions::with_first(remote, driver));
 				}
 				Err(e) if e.is_auth() && secrets::needs_password(&self.conn) => {

@@ -255,6 +255,12 @@ pub trait Driver: Send {
 	/// `PostgreSQL 17.2`.
 	fn server_version(&self) -> &str;
 
+	/// Whose login this is when it is not a user and password the person gave: "Signed in as tlewis2@company.com via
+	/// Windows Azure CLI" for an Entra token. `None` for the rest.
+	fn identity(&self) -> Option<&str> {
+		None
+	}
+
 	/// A handle that cancels this connection's statements.
 	fn canceller(&self) -> Box<dyn Canceller>;
 

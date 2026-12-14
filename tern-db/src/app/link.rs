@@ -40,6 +40,8 @@ pub(super) struct Link {
 	worker: Option<JoinHandle<()>>,
 	pub phase: Phase,
 	pub version: Option<String>,
+	/// Whose Entra token logged in: "Signed in as … via …".
+	pub identity: Option<String>,
 	pub tunnel: Option<TunnelUi>,
 	pub canceller: Option<Arc<dyn Canceller>>,
 	pub remote: Option<Remote>,
@@ -108,6 +110,7 @@ impl Link {
 			worker: None,
 			phase: Phase::Disconnected,
 			version: None,
+			identity: None,
 			tunnel: None,
 			canceller: None,
 			remote: None,

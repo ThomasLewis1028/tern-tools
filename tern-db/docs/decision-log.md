@@ -1199,3 +1199,27 @@ Every window looks at the modified time and length of `connections.toml` once a 
 so a connection saved in a popup, another window or an editor appears without a restart. A file with no connection in it is said once
 and ignored; a changed choice of databases is applied to the open connection without a new login.
 
+## DEC-048 - Entra Integrated: the Windows Azure CLI first under WSL, and whose token it is
+
+**Date:** 2026-12-14
+**Status:** Decided
+
+Thomas's team signs in to Azure SQL with "Microsoft Entra Integrated". tern-db's `auth = "entra"` already logged in with a token from
+`az`, but under WSL tern-db is the Linux build, so `az` there needs an interactive `az login` of its own. The Windows Azure CLI
+signs in through the Windows account broker (WAM) and gives tokens silently; text output from a Windows program through WSL interop
+is fine (only the Surface Protocol cannot cross it).
+
+Without a `token_command` the sources are, in order: the Windows Azure CLI through `cmd.exe /c az account get-access-token … --query
+accessToken -o tsv` (WSL only; run from `/mnt/c` so cmd.exe does not warn about a WSL directory, and the last single-word line of the
+output is the token, so any wrapper noise and CRLF are dropped), then the local `az` (`az.cmd` on Windows), then an error that lists
+each source and why it failed with the fix (`az login` in PowerShell or WSL; `winget install Microsoft.AzureCLI`). An explicit
+`token_command` is the only source when set. One query, not two: the account and expiry are read from the token's own claims,
+decoded locally (`upn`, else `unique_name`, `preferred_username`, `email`; `exp`), so no second `az` call and no network. The
+account is shown as "Signed in as X via Windows Azure CLI" in the connection's head and in Test connection; the token is never
+logged, printed or put in an error (`Login`'s `Debug` leaves it out). The cache is per process, keyed by the command (empty for the
+default sources) and refreshed five minutes before `exp` (it was two), and a login the server refuses clears it. The `Tools` struct
+(`wsl`, `cmd.exe`, `az`, the Windows directory) lets tests put stub scripts in place of the programs; `TERN_DB_WSL=1|0` overrides
+the detection. `default_token_command()` is gone (the form's hint says what the sources are). The form's label is "Microsoft
+Entra Integrated (Azure CLI)"; the TOML value stays `entra`.
+
+**Not proven here:** the real WAM token from the Windows `az` through interop; that needs Thomas's laptop.

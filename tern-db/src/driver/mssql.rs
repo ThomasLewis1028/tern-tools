@@ -10,6 +10,7 @@
 mod auth;
 mod catalog;
 mod edit;
+mod entra;
 mod messages;
 mod types;
 
@@ -25,7 +26,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::Notify;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
-pub use auth::{entra_token, uses_password};
+pub use auth::uses_password;
 
 use super::{
 	Canceller, ColumnMeta, Completed, DbError, Driver, Edited, ErrorInfo, ErrorKind, ExportDone, Follow, Message, Page,
@@ -83,6 +84,8 @@ pub struct MssqlDriver {
 	client: Tds,
 	spec: Spec,
 	version: String,
+	/// Whose Entra token logged in: "Signed in as … via …".
+	identity: Option<String>,
 	/// The database the connection works in now.
 	database: String,
 	cancel: Arc<CancelState>,
@@ -105,7 +108,7 @@ pub fn connect(target: &Target, password: Option<&str>) -> Result<MssqlDriver, D
 		.build()
 		.map_err(|e| DbError::client(format!("cannot start the SQL Server runtime: {e}")))?;
 	let database = target.database().to_owned();
-	let mut client = rt.block_on(open(&spec, &database))?;
+	let (mut client, identity) = rt.block_on(open(&spec, &database))?;
 	let (version, database) = rt
 		.block_on(async {
 			let info = scalar_row(
@@ -133,6 +136,7 @@ pub fn connect(target: &Target, password: Option<&str>) -> Result<MssqlDriver, D
 		client,
 		spec,
 		version,
+		identity,
 		database,
 		cancel: Arc::new(CancelState { asked: AtomicBool::new(false), wake: Notify::new() }),
 		capture,
@@ -141,7 +145,7 @@ pub fn connect(target: &Target, password: Option<&str>) -> Result<MssqlDriver, D
 }
 
 /// One TCP connection and login to `database` (empty: the login's default).
-async fn open(spec: &Spec, database: &str) -> Result<Tds, DbError> {
+async fn open(spec: &Spec, database: &str) -> Result<(Tds, Option<String>), DbError> {
 	// tiberius takes the process-wide rustls provider (no aws-lc here): the ring one the Postgres driver uses too.
 	#[allow(deprecated, reason = "ring has no post-quantum key exchange; this is a database link, not a browser")]
 	fn provider() -> rustls::crypto::CryptoProvider {
@@ -172,7 +176,7 @@ async fn open(spec: &Spec, database: &str) -> Result<Tds, DbError> {
 	if let Some(instance) = &conn.instance {
 		config.instance_name(instance);
 	}
-	let method = auth::resolve(conn, spec.password.as_deref())?;
+	let auth::Resolved { method, identity } = auth::resolve(conn, spec.password.as_deref())?;
 	config.authentication(method);
 	let connecting = async {
 		let tcp = if conn.instance.is_some() {
@@ -183,23 +187,25 @@ async fn open(spec: &Spec, database: &str) -> Result<Tds, DbError> {
 				.map_err(|e| DbError::connection(format!("cannot reach {}:{}: {e}", spec.host, spec.port)))?
 		};
 		tcp.set_nodelay(true).ok();
-		Client::connect(config, tcp.compat_write()).await.map_err(|e| {
+		let client = Client::connect(config, tcp.compat_write()).await.map_err(|e| {
 			let err = db_error(e);
 			// A token the server refused may have been revoked: ask for a fresh one next time.
 			if conn.auth == Some(crate::config::Auth::Entra) {
 				auth::forget_tokens();
 			}
 			err
-		})
+		})?;
+		Ok::<_, DbError>(client)
 	};
-	tokio::time::timeout(CONNECT_TIMEOUT, connecting).await.map_err(|_| {
+	let client = tokio::time::timeout(CONNECT_TIMEOUT, connecting).await.map_err(|_| {
 		DbError::connection(format!(
 			"no answer from {}:{} within {} s",
 			spec.host,
 			spec.port,
 			CONNECT_TIMEOUT.as_secs()
 		))
-	})?
+	})??;
+	Ok((client, identity))
 }
 
 /// The first row of a query as values.
@@ -606,7 +612,8 @@ impl MssqlDriver {
 
 	/// Logs in again to `database`, replacing the connection.
 	fn reconnect(&mut self, database: &str) -> Result<(), DbError> {
-		let client = self.rt.block_on(open(&self.spec, database))?;
+		let (client, identity) = self.rt.block_on(open(&self.spec, database))?;
+		self.identity = identity;
 		self.client = client;
 		database.clone_into(&mut self.database);
 		Ok(())
@@ -627,6 +634,10 @@ struct DescribedColumn {
 impl Driver for MssqlDriver {
 	fn server_version(&self) -> &str {
 		&self.version
+	}
+
+	fn identity(&self) -> Option<&str> {
+		self.identity.as_deref()
 	}
 
 	fn canceller(&self) -> Box<dyn Canceller> {

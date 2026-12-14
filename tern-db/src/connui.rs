@@ -1668,13 +1668,18 @@ impl Ui {
 	fn login_field(&self) -> Node<Wire> {
 		ui::field(label_of("Login", true))
 			.key("f_auth")
+			.hint(if self.form.auth == Auth::Entra {
+				"Uses the signed-in Azure CLI account (under WSL: the Windows one). A SQL login (user and password) stays available."
+			} else {
+				"How to log in. Microsoft Entra Integrated uses the Azure CLI's signed-in account."
+			})
 			.child(
 				ui::select()
 					.key("in")
 					.value(self.form.auth.key())
 					.option(SelectOption::new("sql", "SQL login (user and password)"))
 					.option(SelectOption::new("windows", "Windows (SSPI, on Windows)"))
-					.option(SelectOption::new("entra", "Microsoft Entra (token from az)"))
+					.option(SelectOption::new("entra", "Microsoft Entra Integrated (Azure CLI)"))
 					.on_change(|c| Msg::AuthChange(c.value.as_str().unwrap_or("sql").to_owned()).into()),
 			)
 			.into()
@@ -1738,7 +1743,7 @@ impl Ui {
 				col = col.child(self.field_with(
 					FormField::TokenCommand,
 					"Token command",
-					Some(&format!("prints an access token; empty: {}", config::default_token_command())),
+					Some(&format!("prints an access token; empty: {}", config::ENTRA_SOURCES)),
 					problems,
 					false,
 				));
@@ -2087,6 +2092,9 @@ impl Ui {
 							.item("Database", r.database.clone())
 							.item("Databases", r.databases.join(", "))
 							.item("Server", r.version.lines().next().unwrap_or_default().to_owned());
+						if let Some(who) = &r.identity {
+							kv = kv.item("Microsoft Entra", who.clone());
+						}
 						if let Some(w) = r.can_write {
 							kv = kv.item(
 								"Can write",

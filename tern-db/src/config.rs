@@ -101,11 +101,8 @@ pub fn is_azure_host(host: &str) -> bool {
 	host.to_ascii_lowercase().ends_with(".database.windows.net")
 }
 
-/// The command that prints an Entra access token for SQL Server (`az` is `az.cmd` on Windows).
-pub fn default_token_command() -> String {
-	let az = if cfg!(windows) { "az.cmd" } else { "az" };
-	format!("{az} account get-access-token --resource https://database.windows.net/ --query accessToken -o tsv")
-}
+/// Where `auth = "entra"` gets its token without a `token_command`, for the form's hint (DEC-048).
+pub const ENTRA_SOURCES: &str = "the Windows Azure CLI when in WSL, then az";
 
 /// How hard a direct or tunnelled connection insists on TLS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -198,7 +195,7 @@ pub struct Connection {
 	/// SQL Server: accept any server certificate (a self-signed on-prem server needs this).
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub trust_server_certificate: Option<bool>,
-	/// SQL Server with `auth = "entra"`: the command that prints the access token; `None` is [`default_token_command`].
+	/// SQL Server with `auth = "entra"`: the command that prints the access token; `None` is the Azure CLI, Windows's under WSL first ([`ENTRA_SOURCES`]).
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub token_command: Option<String>,
 	/// The databases and schemas the sidebar shows (DEC-044).

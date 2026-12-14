@@ -18,6 +18,8 @@ pub struct Report {
 	pub database: String,
 	/// The databases the role can see, without templates.
 	pub databases: Vec<String>,
+	/// Whose Entra token logged in: "Signed in as tlewis2@company.com via Windows Azure CLI".
+	pub identity: Option<String>,
 	/// How it got there: "through ssh ds1 to 172.18.0.4:5432 (container wiki-js-db-1)".
 	pub route: String,
 	/// Whether the login can write in the database it landed in (SQL Server only: a PostgreSQL connection is
@@ -106,6 +108,7 @@ pub fn test(
 		user: cell(1),
 		database: cell(2),
 		databases: dbs.into_iter().filter_map(|r| r.into_iter().next()).collect(),
+		identity: None,
 		route,
 		can_write: None,
 	};
@@ -138,6 +141,7 @@ fn mssql_report(
 		user: cell(1),
 		database: cell(2),
 		databases: dbs.into_iter().filter_map(|r| r.into_iter().next()).collect(),
+		identity: driver.identity().map(str::to_owned),
 		route,
 		can_write: Some(cell(3) == "1"),
 	};

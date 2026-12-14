@@ -266,10 +266,10 @@ port = 1433                   # default; leave it when `instance` is set
 instance = "SQLEXPRESS"       # optional named instance, found through SQL Browser (UDP 1434)
 database = "Lego"             # optional: the login's default database when empty
 user = "thomas"               # not used by auth = "entra"
-auth = "sql"                  # "sql" (default), "windows" or "entra"
+auth = "sql"                  # "sql" (default), "windows" or "entra" (Microsoft Entra Integrated)
 encrypt = "required"          # "required" (default), "on" (when offered) or "off"; Azure SQL forbids "off"
 trust_server_certificate = false   # true skips checking the certificate (a self-signed server)
-token_command = "az account get-access-token --resource https://database.windows.net/ --query accessToken -o tsv"
+# token_command = "…"        # optional, auth = "entra" only: a command that prints the token; replaces the sources below
 read_only = true              # default true
 ```
 
@@ -283,11 +283,30 @@ other than 1433, with `ssh` or with `container`. `ssh` tunnels work as for Postg
 | --- | --- | --- |
 | `sql` | `user` and a password: the keyring entry `tern-db` / `user@host:port/database`, else the prompt in the pane. There is no pgpass for SQL Server. | everywhere |
 | `windows` | Integrated login as the current Windows user (SSPI). A `DOMAIN\user` in `user` with a password is also accepted. | **Windows only.** On Linux it is an error that says so: the Rust SSPI/Kerberos crate conflicts with the Tern SDK's crypto crates and Kerberos would need the system GSSAPI. |
-| `entra` | Microsoft Entra ID with an access token from `token_command` (default: `az account get-access-token`, `az.cmd` on Windows). Run `az login` first. | everywhere `az` is installed |
+| `entra` | **Microsoft Entra Integrated (Azure CLI)**: an access token from the Azure CLI you are signed in with, the way SSMS's "Microsoft Entra Integrated" signs in. See below. | everywhere the Azure CLI is installed |
 
-The token is cached until its `exp` claim passes (a token without one is fetched again each time) and is never logged,
-shown or stored. When `token_command` fails its stderr is shown verbatim, followed by "Run `az login`". The command runs
-through `sh -c` (`cmd /S /C` on Windows).
+The form offers `entra` as "Microsoft Entra Integrated (Azure CLI)"; the TOML value stays `entra`. A SQL login (`auth = "sql"`,
+user and password) remains available on the same server.
+
+#### Where the Entra token comes from
+
+Without a `token_command`, in this order (DEC-048):
+
+1. **Under WSL, the Windows Azure CLI** through interop (`cmd.exe /c az account get-access-token --resource
+   https://database.windows.net/ …`). It signs in through the Windows account broker and hands out tokens silently, so a team
+   member who is signed in on Windows needs nothing in WSL. (WSL's own `az` would need its own interactive `az login`.) WSL is
+   detected through `WSL_DISTRO_NAME` or `/proc/sys/fs/binfmt_misc/WSLInterop`; `TERN_DB_WSL=1|0` overrides it.
+2. **The local `az`** (`az` on Linux and macOS, `az.cmd` on Windows).
+3. Otherwise an error that lists what was tried and why each failed, and the fix: run **`az login` once** in PowerShell on Windows
+   (or in WSL), and `winget install Microsoft.AzureCLI` if the Windows Azure CLI is missing.
+
+A `token_command` on the connection replaces all of these. It runs through `sh -c` (`cmd /S /C` on Windows); when it fails its
+stderr is shown verbatim, followed by "Run `az login`".
+
+**Whose login it is** is read from the token's own claims (`upn`, else `unique_name`, `preferred_username`, `email`), locally,
+and shown in the connection's head and in Test connection: "Signed in as tlewis2@company.com via Windows Azure CLI". The token
+itself is cached in memory until five minutes before its `exp` claim passes (a token without one is fetched again each time),
+asked for again by the next login or reconnect, and is never logged, shown or stored.
 
 ### Databases and names on SQL Server
 

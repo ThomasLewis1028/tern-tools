@@ -768,12 +768,13 @@ impl App {
 			}
 			Event::Notice(text) => self.notice = Some(text),
 			Event::KeyringFailed(why) => self.link.keyring_failed = Some(why),
-			Event::Connected { version, canceller, remote } => {
+			Event::Connected { version, identity, canceller, remote } => {
 				if self.link.version.is_some() {
 					self.notice = Some("reconnected".to_owned());
 				}
 				self.link.phase = Phase::Ready;
 				self.link.version = Some(version);
+				self.link.identity = identity;
 				self.link.canceller = Some(canceller);
 				self.link.password.clear();
 				if self.pw_focus.as_ref() == Some(&self.link.id) {
@@ -3113,6 +3114,7 @@ mod tests {
 		}
 		let connected = Event::Connected {
 			version: "SQL Server".to_owned(),
+			identity: None,
 			canceller: Arc::new(Quiet),
 			remote: Remote { target, password: None },
 		};

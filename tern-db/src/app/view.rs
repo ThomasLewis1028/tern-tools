@@ -81,10 +81,16 @@ impl App {
 			meta.push_str(v);
 			meta.push_str(" · ");
 		}
+		if let Some(who) = &self.link.identity {
+			meta.push_str(who);
+			meta.push_str(" · ");
+		}
+		// An Entra login has no user: the account is the identity above.
+		let user = if c.user.is_empty() { String::new() } else { format!("{}@", c.user) };
 		if let Some(container) = &c.container {
-			meta.push_str(&format!("{}@{}:{}/{} via container network", c.user, container, c.port, c.database));
+			meta.push_str(&format!("{user}{container}:{}/{} via container network", c.port, c.database));
 		} else {
-			meta.push_str(&format!("{}@{}:{}/{}", c.user, c.host, c.port, c.database));
+			meta.push_str(&format!("{user}{}:{}/{}", c.host, c.port, c.database));
 		}
 		if let Some(alias) = &c.ssh {
 			meta.push_str(&format!(" via {alias}"));
