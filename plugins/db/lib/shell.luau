@@ -378,6 +378,7 @@ end
 --   env       variables for the program
 --   before    the user's own commands, run first (and written in the shell's own language)
 --   clear     clear the screen first
+--   then_exit end the shell once the program has ended (`; exit`, `& exit` in cmd): for a pane that exists only to run it
 -- `target` is { family, flavor }; a Windows `program` and `cwd` are spelled for the flavor.
 local function build(spec: any, target: { family: string, flavor: string }): string
 	local family, flavor = target.family, target.flavor
@@ -458,17 +459,23 @@ local function build(spec: any, target: { family: string, flavor: string }): str
 		table.insert(steps, invocation)
 	end
 
+	local line
 	if family == "powershell" then
 		-- Windows PowerShell 5.1 has no `&&`: each step runs only if the one before succeeded.
-		local line = steps[#steps]
+		line = steps[#steps]
 		for i = #steps - 1, 1, -1 do
 			line = steps[i] .. "; if ($?) { " .. line .. " }"
 		end
-		return line
 	elseif family == "nu" then
-		return table.concat(steps, "; ")
+		line = table.concat(steps, "; ")
+	else
+		line = table.concat(steps, " && ")
 	end
-	return table.concat(steps, " && ")
+	if spec.then_exit then
+		-- After the program whether or not it succeeded, so the pane goes with it.
+		line ..= if family == "cmd" then " & exit" else "; exit"
+	end
+	return line
 end
 
 -- Characters that mean the same, unquoted, in bash, PowerShell 5 and 7 and cmd.exe.
@@ -478,7 +485,7 @@ local EVERYWHERE = "^[%w_%-%./:]+$"
 -- (`C:/Users/x/tern-db.exe`, which Git Bash, PowerShell and cmd.exe all run) and words that need no quoting anywhere.
 -- Only a bare program and words qualify: no cd, clear, before or environment, which need each shell's own syntax.
 local function polyglot(spec: any): string?
-	if spec.cwd or spec.clear or spec.before or spec.raw_args or next(spec.env or {}) ~= nil then
+	if spec.cwd or spec.clear or spec.before or spec.raw_args or spec.then_exit or next(spec.env or {}) ~= nil then
 		return nil
 	end
 	local program = shell.path("msys", spec.program)

@@ -454,3 +454,16 @@ Linux, where `PATH` already works, suggests.
 **Consequences:** A saved configuration made from a fallback hit holds a machine-specific absolute path, which is
 fine because `.tern/run.json` is per-user and ignored. A Godot installed anywhere else still needs a saved
 configuration. Windows is unchanged.
+
+## DEC-013 - db: "Open Databases" focuses the open window; add and manage float over the focused pane
+
+**Date:** 2026-12-14
+**Status:** Decided
+
+The palette command `window` (id kept) is now **Open Databases**. It opens `tern-db open` in a tab named Databases, unless this
+session already has a busy tab of that name, which it focuses instead (`cx.session:tabs()`, then `cx.layout:focus`). **Add database
+connection…** and **Manage database connections** (and the picker's last two rows) float a pane over the focused one and run
+`tern-db add --popup` / `connections --popup` there; the line ends with the shell's own `exit`, so the pane closes when tern-db does. tern-db before 0.1.7 does not know
+`--popup`, so the plugin leaves it out for those (the form then offers Open now, and the pane stays until closed). See tern-db DEC-046
+and DEC-047. db 0.2.7 needs no new tern-db to work, only for the popups to close cleanly.
+

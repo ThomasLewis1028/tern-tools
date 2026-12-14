@@ -354,6 +354,26 @@ eq(
 	"\"$HOME\"'/.local/share/tern-db/bin/tern-db' add"
 )
 
+-- A popup pane ends with the program: the shell's own "exit afterwards".
+local function popup(target)
+	return shell.line({ program = EXE, args = { "add", "--popup" }, then_exit = true }, target)
+end
+local function posix_popup(target)
+	return shell.line({ program = "/usr/bin/tern-db", args = { "add", "--popup" }, then_exit = true }, target)
+end
+eq("exit after, bash", posix_popup(POSIX), "'/usr/bin/tern-db' add --popup; exit")
+eq("exit after, fish", posix_popup(FISH), "'/usr/bin/tern-db' add --popup; exit")
+eq("exit after, WSL", popup(WSL), "'/mnt/c/Users/tlewis2/AppData/Local/Tern/plugin-data/db/bin/1271baf00115/tern-db.exe' add --popup; exit")
+eq("exit after, pwsh", popup(PWSH), "& '" .. EXE .. "' add --popup; exit")
+eq("exit after, Windows PowerShell", popup(PS5), "& '" .. EXE .. "' add --popup; exit")
+eq("exit after, cmd", popup(CMD), '"' .. EXE .. '" add --popup & exit')
+eq("exit after, nu", posix_popup(NU), "^'/usr/bin/tern-db' add --popup; exit")
+eq(
+	"exit after, Windows PowerShell with a cd keeps the step guard",
+	shell.line({ program = EXE, cwd = "C:\\x", then_exit = true }, PS5),
+	"Set-Location -LiteralPath 'C:\\x'; if ($?) { & '" .. EXE .. "' }; exit"
+)
+eq("no exit unless asked", shell.line({ program = EXE, args = { "add" } }, PWSH), "& '" .. EXE .. "' add")
 if failures > 0 then
 	error(string.format("%d of %d shell tests failed", failures, count), 0)
 end

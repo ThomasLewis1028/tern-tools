@@ -1,8 +1,9 @@
 --!nonstrict
 -- db, window half: "Open database…" lists the connections `tern-db list --json` knows, asks which one,
 -- and opens it in a new tab named after it, running `tern-db open '<name>'`; its last rows add a connection and manage
--- them. "Add database connection…" and "Manage database connections" open `tern-db add` and `tern-db connections`
--- in a tab of their own.
+-- them. "Open Databases" opens the window with every connection in a tab named Databases, or focuses the one already
+-- open in this session. "Add database connection…" and "Manage database connections" open `tern-db add --popup` and
+-- `tern-db connections --popup` in a pane floated over the focused one; its shell ends with tern-db (`; exit`), which closes it.
 --
 -- tern-db itself is a standalone program: this plugin only starts it. lib/install.luau finds it (login shell's PATH,
 -- ~/.cargo/bin, the copy this plugin downloaded into its data folder, the checkout's target/release) and, when there is
@@ -24,6 +25,12 @@ local LIST_TIMEOUT_MS = 8000
 
 local READY_POLL_MS = 50
 local READY_GIVE_UP_MS = 10000
+-- The share of the pane it floats over that a popup takes: wide enough for the form, small enough to read as a popup.
+local POPUP_SIZE = { 0.6, 0.7 }
+-- The name of the tab that holds the window of every connection (the one "Open Databases" looks for).
+local WINDOW_TAB = "Databases"
+-- The first tern-db that has `add --popup` and `connections --popup`.
+local POPUP_VERSION = { 0, 1, 7 }
 
 -- The first line of a process's complaint, for a toast.
 local function first_line(text: string): string
@@ -204,20 +211,62 @@ local function type_when_ready(pane_id: number, name: string, build, waited: num
 	end)
 end
 
+-- A pane for a popup, floated over the focused pane (`cx.layout:float`, about 60% by 70% of it), or nil when there is no
+-- pane to float over or Tern refused. The pane is closed again when it could not be floated.
+local function float_pane(cx)
+	local over = cx.session:focused()
+	if over == nil then
+		return nil
+	end
+	local pane_id = cx.layout:split(over, "right", {})
+	if pane_id == nil then
+		return nil
+	end
+	local floated, why = cx.layout:float(pane_id, over, "tr", { focus = true, size = POPUP_SIZE })
+	if not floated then
+		tern.log.debug("popup not floated", tostring(why))
+		pcall(function()
+			cx.layout:close(pane_id)
+		end)
+		return nil
+	end
+	-- The popup is where the keys go: the form is the point of it. Once it is focused the size is asked for again, in
+	-- place (Tern clamps a float to a share of the frame, so this may still come out smaller than asked).
+	pcall(function()
+		cx.layout:focus(pane_id)
+		cx.layout:float(pane_id, nil, nil, { focus = false, size = POPUP_SIZE })
+	end)
+	return pane_id
+end
+
 -- Opens a tab named `name` with a shell and runs `<program> <args>` in it, written for that shell. `args` are words
 -- after the program: plain strings are quoted when needed, { q = text } always. `config` is the connections file to
 -- give it, when one is known.
-local function launch(cx, found: any, name: string, args: { any }, config: string?)
-	local pane_id = cx.layout:new_tab({})
+-- With `popup`, the tab is a pane floated over the focused one instead (Tern floats only panes of a tab, and tern-db is given
+-- `--popup`, which needs 0.1.7), and it closes when tern-db ends.
+local function launch(cx, found: any, name: string, args: { any }, config: string?, popup: boolean?)
+	local pane_id = nil
+	local floating = false
+	if popup then
+		pane_id = float_pane(cx)
+		floating = pane_id ~= nil
+	end
+	if pane_id == nil then
+		pane_id = cx.layout:new_tab({})
+	end
 	if pane_id == nil then
 		cx:toast("error", name .. " not opened", "The tab could not be opened")
 		return
 	end
-	local info = cx.session:pane(pane_id)
-	if info and info.tab then
-		pcall(function()
-			cx.layout:name_tab(info.tab, name)
-		end)
+	if not floating then
+		local info = cx.session:pane(pane_id)
+		if info and info.tab then
+			pcall(function()
+				cx.layout:name_tab(info.tab, name)
+			end)
+		end
+	elseif install.at_least(found.version, POPUP_VERSION[1], POPUP_VERSION[2], POPUP_VERSION[3]) then
+		table.insert(args, "--popup")
 	end
 	local function build(target)
 		local words = {}
@@ -246,19 +295,43 @@ local function launch(cx, found: any, name: string, args: { any }, config: strin
 		for _, a in args do
 			table.insert(words, a)
 		end
-		return shell.line({ program = found.program, args = words }, target)
+		-- A popup's shell ends with tern-db (`; exit`), and Tern closes the pane when its shell ends.
+		return shell.line({ program = found.program, args = words, then_exit = floating }, target)
 	end
 	type_when_ready(pane_id, name, build, 0)
 end
 
--- Finds tern-db (offering the download when it is missing), then opens it in a tab.
-local function open_tab(cx, name: string, args: { any })
+-- Finds tern-db (offering the download when it is missing), then opens it in a tab, or in a floated popup.
+local function open_tab(cx, name: string, args: { any }, popup: boolean?)
 	local w = enter(cx)
 	local config = if w then shared_config(w) else nil
 	install.ensure(cx, function(found, cx2)
 		found.default_config = config
-		launch(cx2, found, name, args, nil)
+		launch(cx2, found, name, args, nil, popup)
 	end, w)
+end
+
+-- The pane of a window of every connection that is already open in this session: a tab named Databases with a command
+-- running in it. Nil when there is none, so a second one is never opened by "Open Databases".
+local function open_databases_pane(cx): number?
+	local ok, found = pcall(function()
+		local current = nil
+		for _, s in cx.session:sessions() do
+			if s.current then
+				current = s.id
+			end
+		end
+		for _, t in cx.session:tabs() do
+			if t.name == WINDOW_TAB and t.busy and (current == nil or t.session == nil or t.session == current) then
+				return t.pane
+			end
+		end
+		return nil
+	end)
+	if ok then
+		return found
+	end
+	return nil
 end
 
 local function command(def)
@@ -298,10 +371,10 @@ command({
 					return
 				end
 				if item.kind == "add" then
-					launch(cx3, found, "Add database connection", { "add" }, config)
+					launch(cx3, found, "Add database connection", { "add" }, config, true)
 					return
 				elseif item.kind == "manage" then
-					launch(cx3, found, "Database connections", { "connections" }, config)
+					launch(cx3, found, "Database connections", { "connections" }, config, true)
 					return
 				end
 				local name = item.connection.name
@@ -311,12 +384,18 @@ command({
 	end,
 })
 
+-- The id stays `window` (it was "Open tern-db"): a binding to it keeps working.
 command({
 	id = "window",
-	title = "Open tern-db",
+	title = "Open Databases",
 	icon = "database",
 	run = function(cx)
-		open_tab(cx, "Databases", { "open" })
+		local existing = open_databases_pane(cx)
+		if existing then
+			cx.layout:focus(existing)
+			return
+		end
+		open_tab(cx, WINDOW_TAB, { "open" })
 	end,
 })
 
@@ -325,7 +404,7 @@ command({
 	title = "Add database connection…",
 	icon = "plus",
 	run = function(cx)
-		open_tab(cx, "Add database connection", { "add" })
+		open_tab(cx, "Add database connection", { "add" }, true)
 	end,
 })
 
@@ -334,7 +413,7 @@ command({
 	title = "Manage database connections",
 	icon = "settings",
 	run = function(cx)
-		open_tab(cx, "Database connections", { "connections" })
+		open_tab(cx, "Database connections", { "connections" }, true)
 	end,
 })
 

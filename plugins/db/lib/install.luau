@@ -138,6 +138,12 @@ local function compare(a: { number }, b: { number }): number
 	return 0
 end
 
+-- Whether the version text `have` is at least major.minor.patch (an unreadable one is not).
+function install.at_least(have: string?, major: number, minor: number, patch: number): boolean
+	local parsed = if have then parse_version(have) else nil
+	return parsed ~= nil and compare(parsed, { major, minor, patch }) >= 0
+end
+
 ---------------------------------------------------------------------------------------------------------------------
 -- Where tern-db is
 ---------------------------------------------------------------------------------------------------------------------
