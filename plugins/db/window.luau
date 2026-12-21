@@ -31,6 +31,8 @@ local POPUP_SIZE = { 0.6, 0.7 }
 local WINDOW_TAB = "Databases"
 -- The first tern-db that has `add --popup` and `connections --popup`.
 local POPUP_VERSION = { 0, 1, 7 }
+-- The first tern-db that has SQLite (connections of kind "sqlite" and `open-file`).
+local SQLITE_VERSION = { 0, 1, 10 }
 
 -- The first line of a process's complaint, for a toast.
 local function first_line(text: string): string
@@ -164,8 +166,12 @@ local function list(cx, done)
 end
 
 local function describe(c: any): string
-	local where = if type(c.ssh) == "string" then "via " .. c.ssh else tostring(c.host) .. ":" .. tostring(c.port)
 	local mode = if c.read_only == false then "read-write" else "read-only"
+	if c.kind == "sqlite" then
+		-- A file: the path is the whole address.
+		return "SQLite · " .. tostring(c.database) .. " · " .. mode
+	end
+	local where = if type(c.ssh) == "string" then "via " .. c.ssh else tostring(c.host) .. ":" .. tostring(c.port)
 	return where .. " · " .. tostring(c.database) .. " · " .. mode
 end
 
@@ -372,7 +378,7 @@ command({
 			local config = if #connections > 0 then connections[1].config else nil
 			table.insert(items, {
 				label = "Add connection…",
-				detail = "Look for PostgreSQL on an ssh host, test it, save it",
+				detail = "PostgreSQL, SQL Server or a SQLite file: test it, save it",
 				icon = "plus",
 				kind = "add",
 			})
@@ -397,6 +403,37 @@ command({
 				launch(cx3, found, name, { "open", { q = name } }, item.connection.config)
 			end)
 		end)
+	end,
+})
+
+-- "Open SQLite file…": asks for the path of a database file and opens it alone in a tab named after the file, read-only,
+-- without saving a connection for it (`tern-db open-file`). A file that is worth keeping goes in with Add database connection….
+command({
+	id = "sqlite",
+	title = "Open SQLite file…",
+	icon = "database",
+	run = function(cx)
+		cx:prompt({ placeholder = "Path of a SQLite database file (absolute, or ~/…)", icon = "database", action = "open" })
+			:next(function(typed, _err, cx2)
+				if type(typed) ~= "string" or not cx2 then
+					return
+				end
+				local path = typed:match("^%s*(.-)%s*$")
+				if path == "" then
+					return
+				end
+				local name = path:match("([^/\\]+)[/\\]*$") or path
+				local w = enter(cx2)
+				local config = if w then shared_config(w) else nil
+				install.ensure(cx2, function(found, cx3)
+					if not install.at_least(found.version, SQLITE_VERSION[1], SQLITE_VERSION[2], SQLITE_VERSION[3]) then
+						cx3:toast("error", "This tern-db cannot open a SQLite file", "Update tern-db: SQLite needs 0.1.10 or newer.")
+						return
+					end
+					found.default_config = config
+					launch(cx3, found, name, { "open-file", { q = path } }, nil, false)
+				end, w)
+			end)
 	end,
 })
 
