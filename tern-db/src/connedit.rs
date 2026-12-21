@@ -589,10 +589,13 @@ mod tests {
 		let d = Dir::new("sqlite");
 		let f = d.file();
 		append(&f, &conn("qm")).unwrap();
-		let file = Connection::file("qm", "/data/app.db", false, true);
+		let file = Connection::file("qm", config::TEST_FILE, false, true);
 		replace(&f, "qm", &file).unwrap();
 		let text = std::fs::read_to_string(&f).unwrap();
-		assert!(text.contains("kind = \"sqlite\"") && text.contains("path = \"/data/app.db\""), "{text}");
+		assert!(
+			text.contains("kind = \"sqlite\"") && text.contains(&format!("path = \"{}\"", config::TEST_FILE)),
+			"{text}"
+		);
 		assert!(text.contains("create = true") && text.contains("read_only = false"), "{text}");
 		for stale in ["host", "port", "database", "user", "ssh", "sslmode"] {
 			assert!(!text.contains(&format!("{stale} =")), "{stale} stayed: {text}");
@@ -610,6 +613,6 @@ mod tests {
 		let (field, message) = check(&Connection::file("x", "data.db", true, false)).unwrap_err();
 		assert_eq!(field.as_deref(), Some("path"));
 		assert!(message.contains("absolute path"), "{message}");
-		assert!(check(&Connection::file("x", "/data/a.db", true, true)).is_err(), "create needs read_only off");
+		assert!(check(&Connection::file("x", config::TEST_FILE, true, true)).is_err(), "create needs read_only off");
 	}
 }

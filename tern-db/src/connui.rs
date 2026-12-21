@@ -2609,13 +2609,13 @@ mod tests {
 			[Some(FormField::Name), Some(FormField::Database)]
 		);
 		f.name = with(TextBuf::single_line(), "app");
-		f.database = with(TextBuf::single_line(), "  /data/app.db ");
+		f.database = with(TextBuf::single_line(), &format!("  {} ", config::TEST_FILE));
 		f.host = with(TextBuf::single_line(), "ignored");
 		f.user = with(TextBuf::single_line(), "ignored");
 		let c = f.to_connection().unwrap();
 		assert_eq!(
 			(c.kind, c.database.as_str(), c.host.as_str(), c.port, c.user.as_str()),
-			(Kind::Sqlite, "/data/app.db", "localhost", 0, "")
+			(Kind::Sqlite, config::TEST_FILE, "localhost", 0, "")
 		);
 		assert!(c.read_only && !c.create && c.ssh.is_none() && c.container.is_none());
 		assert_eq!(Form::of(&c).to_connection().unwrap(), c);

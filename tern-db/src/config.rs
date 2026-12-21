@@ -753,6 +753,10 @@ pub fn is_container_name(s: &str) -> bool {
 		&& s.len() <= 128
 }
 
+/// A file path that is absolute wherever the tests run: Windows wants a drive.
+#[cfg(test)]
+pub(crate) const TEST_FILE: &str = if cfg!(windows) { "C:/data/app.db" } else { "/data/app.db" };
+
 /// Finds a connection by exact name.
 pub fn find(connections: Vec<Connection>, name: &str) -> Result<Connection, ConfigError> {
 	let known = connections.iter().map(|c| c.name.clone()).collect();
@@ -993,23 +997,17 @@ user = "klods"
 		assert!(v.shows_database(&server, false, "master") && !v.shows_database(&server, false, "Accounting"));
 	}
 
-	const FILE: &str = r#"
-[[connection]]
-name = "app data"
-kind = "sqlite"
-path = "/var/lib/app/data.db"
-"#;
+	fn file() -> String {
+		format!("\n[[connection]]\nname = \"app data\"\nkind = \"sqlite\"\npath = \"{TEST_FILE}\"\n")
+	}
 
 	#[test]
 	fn a_sqlite_connection_is_a_file_and_read_only_by_default() {
-		let c = parse_str(FILE).unwrap().remove(0);
-		assert_eq!(
-			(c.kind, c.database.as_str(), c.read_only, c.create),
-			(Kind::Sqlite, "/var/lib/app/data.db", true, false)
-		);
+		let c = parse_str(&file()).unwrap().remove(0);
+		assert_eq!((c.kind, c.database.as_str(), c.read_only, c.create), (Kind::Sqlite, TEST_FILE, true, false));
 		assert_eq!((c.host.as_str(), c.port, c.user.as_str(), c.ssh.as_deref()), ("localhost", 0, "", None));
-		assert_eq!(c.address(), "/var/lib/app/data.db");
-		let c = parse_str(&format!("{FILE}read_only = false\ncreate = true\n")).unwrap().remove(0);
+		assert_eq!(c.address(), TEST_FILE);
+		let c = parse_str(&format!("{}read_only = false\ncreate = true\n", file())).unwrap().remove(0);
 		assert!((!c.read_only, c.create) == (true, true));
 		let home = parse_str("[[connection]]\nname = \"h\"\nkind = \"sqlite\"\npath = \"~/x.db\"\n").unwrap().remove(0);
 		assert!(home.file_path().unwrap().is_absolute(), "~/ is the home directory");
@@ -1017,7 +1015,7 @@ path = "/var/lib/app/data.db"
 
 	#[test]
 	fn a_sqlite_connection_refuses_what_a_file_does_not_have_and_what_cannot_work() {
-		let bad = |extra: &str| parse_str(&format!("{FILE}{extra}\n")).unwrap_err();
+		let bad = |extra: &str| parse_str(&format!("{}{extra}\n", file())).unwrap_err();
 		for field in [
 			"host = \"h\"",
 			"port = 1",
