@@ -1,6 +1,6 @@
 [package]
 name = "tern-db"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 description = "A database client for Tern, drawn through the Tern Surface Protocol"
 license = "MIT"
@@ -24,6 +24,8 @@ serde_json = { version = "1", features = ["preserve_order"] }
 toml = "0.9"
 toml_edit = "0.25"
 thiserror = "2"
+# SQLite (DEC-050): the library is built in, so the binary needs nothing installed.
+rusqlite = { version = "0.44.0", features = ["bundled", "column_decltype", "column_metadata"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

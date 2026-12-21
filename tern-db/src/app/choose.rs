@@ -314,9 +314,12 @@ impl App {
 	pub(super) fn conn_menu(l: &Link) -> Actions {
 		let ready = l.phase == Phase::Ready;
 		let gate = |item: MenuItem| if ready { item } else { item.disabled("Connect first") };
+		// A file has one database: nothing to choose, and `databases` is not a field of its configuration.
+		let choose = MenuItem::new("choose-databases", "Choose databases…").icon("database");
+		let choose = if l.conn.kind.is_file() { choose.hidden(true) } else { gate(choose) };
 		let mut a = Actions::new()
 			.menu(MenuItem::new("copy", "").hidden(true))
-			.menu(gate(MenuItem::new("choose-databases", "Choose databases…").icon("database")))
+			.menu(choose)
 			.menu(gate(MenuItem::new("refresh", "Refresh").icon("repeat")))
 			.menu("-");
 		a = if l.phase == Phase::Disconnected {

@@ -394,7 +394,9 @@ impl Worker {
 		}
 		// A batch may return several result sets, and the stream cannot be paused on one to read the next: T-SQL reads each
 		// set to the display cap at once, so there is no "Load more" on SQL Server (DEC-037).
-		let page_size = if dialect == crate::dialect::Dialect::TSql { DISPLAY_CAP } else { PAGE_SIZE };
+		// SQLite reads to the cap at once too: an open statement holds the file's read lock, which blocks other programs'
+		// writes for as long as the person looks at the page.
+		let page_size = if dialect == crate::dialect::Dialect::Postgres { PAGE_SIZE } else { DISPLAY_CAP };
 		let request = Request { sql: sql.to_owned(), page_size, read_only, database };
 		let driver = match sessions.session(request.database.as_deref()) {
 			Ok(d) => d,

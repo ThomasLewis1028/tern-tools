@@ -11,13 +11,15 @@ pub enum Dialect {
 	Postgres,
 	/// Transact-SQL (SQL Server, Azure SQL).
 	TSql,
+	/// SQLite.
+	Sqlite,
 }
 
 impl Dialect {
 	/// `"name"` or `[name]`: quoted whatever the name holds.
 	pub fn quote_ident(self, name: &str) -> String {
 		match self {
-			Self::Postgres => format!("\"{}\"", name.replace('"', "\"\"")),
+			Self::Postgres | Self::Sqlite => format!("\"{}\"", name.replace('"', "\"\"")),
 			Self::TSql => format!("[{}]", name.replace(']', "]]")),
 		}
 	}
@@ -40,9 +42,9 @@ impl Dialect {
 					&& chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '$')
 					&& !self.is_reserved(name)
 			}
-			Self::TSql => {
+			Self::TSql | Self::Sqlite => {
 				chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-					&& chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+					&& chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || (c == '$' && self == Self::TSql))
 					&& !self.is_reserved(name)
 			}
 		};
@@ -57,13 +59,17 @@ impl Dialect {
 				let upper = word.to_ascii_uppercase();
 				TSQL_RESERVED.contains(&upper.as_str())
 			}
+			Self::Sqlite => {
+				let upper = word.to_ascii_uppercase();
+				SQLITE_KEYWORDS.contains(&upper.as_str())
+			}
 		}
 	}
 
 	/// The first characters that make a quoted name: `"` or `[`.
 	pub const fn ident_open(self) -> char {
 		match self {
-			Self::Postgres => '"',
+			Self::Postgres | Self::Sqlite => '"',
 			Self::TSql => '[',
 		}
 	}
@@ -77,11 +83,163 @@ impl Dialect {
 	/// The query that opens a table: `SELECT * FROM <name> LIMIT 500` or `SELECT TOP 500 * FROM <name>`.
 	pub fn peek_statement(self, name: &str, limit: usize) -> String {
 		match self {
-			Self::Postgres => format!("SELECT * FROM {name} LIMIT {limit}"),
+			Self::Postgres | Self::Sqlite => format!("SELECT * FROM {name} LIMIT {limit}"),
 			Self::TSql => format!("SELECT TOP {limit} * FROM {name}"),
 		}
 	}
 }
+
+/// SQLite's keywords (<https://www.sqlite.org/lang_keywords.html>), upper case. Some may be used as names in some places;
+/// all of them are quoted here, which is always right.
+const SQLITE_KEYWORDS: &[&str] = &[
+	"ABORT",
+	"ACTION",
+	"ADD",
+	"AFTER",
+	"ALL",
+	"ALTER",
+	"ALWAYS",
+	"ANALYZE",
+	"AND",
+	"AS",
+	"ASC",
+	"ATTACH",
+	"AUTOINCREMENT",
+	"BEFORE",
+	"BEGIN",
+	"BETWEEN",
+	"BY",
+	"CASCADE",
+	"CASE",
+	"CAST",
+	"CHECK",
+	"COLLATE",
+	"COLUMN",
+	"COMMIT",
+	"CONFLICT",
+	"CONSTRAINT",
+	"CREATE",
+	"CROSS",
+	"CURRENT",
+	"CURRENT_DATE",
+	"CURRENT_TIME",
+	"CURRENT_TIMESTAMP",
+	"DATABASE",
+	"DEFAULT",
+	"DEFERRABLE",
+	"DEFERRED",
+	"DELETE",
+	"DESC",
+	"DETACH",
+	"DISTINCT",
+	"DO",
+	"DROP",
+	"EACH",
+	"ELSE",
+	"END",
+	"ESCAPE",
+	"EXCEPT",
+	"EXCLUDE",
+	"EXCLUSIVE",
+	"EXISTS",
+	"EXPLAIN",
+	"FAIL",
+	"FILTER",
+	"FIRST",
+	"FOLLOWING",
+	"FOR",
+	"FOREIGN",
+	"FROM",
+	"FULL",
+	"GENERATED",
+	"GLOB",
+	"GROUP",
+	"GROUPS",
+	"HAVING",
+	"IF",
+	"IGNORE",
+	"IMMEDIATE",
+	"IN",
+	"INDEX",
+	"INDEXED",
+	"INITIALLY",
+	"INNER",
+	"INSERT",
+	"INSTEAD",
+	"INTERSECT",
+	"INTO",
+	"IS",
+	"ISNULL",
+	"JOIN",
+	"KEY",
+	"LAST",
+	"LEFT",
+	"LIKE",
+	"LIMIT",
+	"MATCH",
+	"MATERIALIZED",
+	"NATURAL",
+	"NO",
+	"NOT",
+	"NOTHING",
+	"NOTNULL",
+	"NULL",
+	"NULLS",
+	"OF",
+	"OFFSET",
+	"ON",
+	"OR",
+	"ORDER",
+	"OTHERS",
+	"OUTER",
+	"OVER",
+	"PARTITION",
+	"PLAN",
+	"PRAGMA",
+	"PRECEDING",
+	"PRIMARY",
+	"QUERY",
+	"RAISE",
+	"RANGE",
+	"RECURSIVE",
+	"REFERENCES",
+	"REGEXP",
+	"REINDEX",
+	"RELEASE",
+	"RENAME",
+	"REPLACE",
+	"RESTRICT",
+	"RETURNING",
+	"RIGHT",
+	"ROLLBACK",
+	"ROW",
+	"ROWS",
+	"SAVEPOINT",
+	"SELECT",
+	"SET",
+	"TABLE",
+	"TEMP",
+	"TEMPORARY",
+	"THEN",
+	"TIES",
+	"TO",
+	"TRANSACTION",
+	"TRIGGER",
+	"UNBOUNDED",
+	"UNION",
+	"UNIQUE",
+	"UPDATE",
+	"USING",
+	"VACUUM",
+	"VALUES",
+	"VIEW",
+	"VIRTUAL",
+	"WHEN",
+	"WHERE",
+	"WINDOW",
+	"WITH",
+	"WITHOUT",
+];
 
 /// The reserved keywords of T-SQL (they cannot be bare identifiers), upper case upper case.
 const TSQL_RESERVED: &[&str] = &[
@@ -295,6 +453,20 @@ mod tests {
 		assert_eq!(d.render_ident("a-b"), "[a-b]");
 		assert_eq!(d.render_ident("ünï"), "[ünï]");
 		assert_eq!(Dialect::Postgres.render_ident("Sets"), "\"Sets\"");
+	}
+
+	#[test]
+	fn sqlite_quotes_with_double_quotes_and_ignores_case() {
+		let d = Dialect::Sqlite;
+		assert_eq!(d.quote_ident("a\"b"), "\"a\"\"b\"");
+		assert_eq!(d.qualified("main", "My Table"), "\"main\".\"My Table\"");
+		assert_eq!(d.render_ident("Sets"), "Sets", "names are case-insensitive");
+		assert_eq!(d.render_ident("order"), "\"order\"");
+		assert_eq!(d.render_ident("Group"), "\"Group\"");
+		assert_eq!(d.render_ident("a$b"), "\"a$b\"", "`$` cannot be in a bare SQLite name");
+		assert_eq!(d.render_ident("my table"), "\"my table\"");
+		assert_eq!(d.peek_statement("t", 500), "SELECT * FROM t LIMIT 500");
+		assert!(!d.guards_client_side());
 	}
 
 	#[test]

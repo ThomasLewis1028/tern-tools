@@ -87,7 +87,9 @@ impl App {
 		}
 		// An Entra login has no user: the account is the identity above.
 		let user = if c.user.is_empty() { String::new() } else { format!("{}@", c.user) };
-		if let Some(container) = &c.container {
+		if c.kind.is_file() {
+			meta.push_str(&c.database);
+		} else if let Some(container) = &c.container {
 			meta.push_str(&format!("{user}{container}:{}/{} via container network", c.port, c.database));
 		} else {
 			meta.push_str(&format!("{user}{}:{}/{}", c.host, c.port, c.database));

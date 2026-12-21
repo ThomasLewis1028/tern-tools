@@ -6,7 +6,7 @@ installed one at a time. Take only the ones you want.
 | Package | What it is | Install |
 |---|---|---|
 | [`plugins/run`](plugins/run) | JetBrains-style run configurations: `.tern/run.json`, an editor block, a picker, a reused run pane | `tern plugin install github.com/ThomasLewis1028/tern-tools/plugins/run` |
-| [`tern-db`](tern-db) | A database client drawn natively in a Tern pane: PostgreSQL, SQL Server and Azure SQL; consoles, result tabs, row editing | the `db` plugin downloads it; or `cargo install --git https://github.com/ThomasLewis1028/tern-tools tern-db`; or a [release](https://github.com/ThomasLewis1028/tern-tools/releases) archive |
+| [`tern-db`](tern-db) | A database client drawn natively in a Tern pane: PostgreSQL, SQL Server, Azure SQL and SQLite files; consoles, result tabs, row editing | the `db` plugin downloads it; or `cargo install --git https://github.com/ThomasLewis1028/tern-tools tern-db`; or a [release](https://github.com/ThomasLewis1028/tern-tools/releases) archive |
 | [`plugins/db`](plugins/db) | Palette commands that open `tern-db`, and **Download tern-db** when it is not installed | `tern plugin install github.com/ThomasLewis1028/tern-tools/plugins/db` |
 
 `tern plugin install github.com/OWNER/REPO/PATH` clones the default branch shallowly and installs only that folder.

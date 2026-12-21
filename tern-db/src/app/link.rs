@@ -283,6 +283,9 @@ impl Link {
 	/// The place the connection is reached through, for a row: the ssh alias, or `container …`, or the host.
 	pub(super) fn where_text(&self) -> String {
 		let c = &self.conn;
+		if c.kind.is_file() {
+			return c.database.clone();
+		}
 		match (&c.ssh, &c.container) {
 			(Some(alias), Some(_)) => format!("container · {alias}"),
 			(None, Some(_)) => "container".to_owned(),

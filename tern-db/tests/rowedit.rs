@@ -32,6 +32,7 @@ fn remote(read_only: bool) -> Remote {
 				encrypt: None,
 				trust_server_certificate: None,
 				token_command: None,
+				create: false,
 				visibility: tern_db::config::Visibility::default(),
 			},
 			via: None,

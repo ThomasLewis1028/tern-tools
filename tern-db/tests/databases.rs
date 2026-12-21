@@ -44,6 +44,7 @@ fn target(read_only: bool) -> Target {
 			encrypt: None,
 			trust_server_certificate: None,
 			token_command: None,
+			create: false,
 			visibility: tern_db::config::Visibility::default(),
 		},
 		via: None,

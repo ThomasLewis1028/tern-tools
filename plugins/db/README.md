@@ -12,6 +12,7 @@ or `tern plugin install github.com/ThomasLewis1028/tern-tools/plugins/db`; from 
 | Command | Does |
 |---|---|
 | Open database… | picker over the connections `tern-db list --json` knows, then opens the chosen one in a new tab; its last rows add and manage connections |
+| Open SQLite file… | asks for the path of a SQLite database file and opens it alone in a tab, read-only, without saving a connection for it (`tern-db open-file`, tern-db 0.1.10 or newer) |
 | Open Databases | a tab named Databases with every connection in the sidebar; when this session already has one, it is focused instead |
 | Add database connection… | the add-connection form in a pane floated over the focused one; it closes when the form is done (tern-db 0.1.7 or newer for a clean close) |
 | Manage database connections | the manage screen, floated the same way |

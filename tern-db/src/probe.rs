@@ -46,6 +46,9 @@ pub fn test(
 	password: Option<&str>,
 	step: &mut dyn FnMut(&str),
 ) -> Result<(Report, Option<String>), Failure> {
+	if conn.kind.is_file() {
+		return file_report(conn, step);
+	}
 	let mut host = conn.host.clone();
 	let mut route: String;
 	if let Some(container) = &conn.container {
@@ -120,6 +123,32 @@ pub fn test(
 		can_write: None,
 	};
 	Ok((report, pw))
+}
+
+/// Opens a SQLite file and reads its schema: what the form's test shows for a connection that has no server. The route is
+/// the file's path, and `can_write` is whether the file can be written on disk (not whether the connection may).
+fn file_report(conn: &Connection, step: &mut dyn FnMut(&str)) -> Result<(Report, Option<String>), Failure> {
+	let path = conn.file_path().unwrap_or_default();
+	step("Opening the file…");
+	let mut driver =
+		driver::connect(&Target::new(conn.clone(), None), None).map_err(|e| Failure::Other(e.to_string()))?;
+	step("Reading the schema…");
+	let list = driver.list_databases().map_err(|e| Failure::Other(e.to_string()))?;
+	let tables = driver
+		.load_catalog(None, &crate::catalog::Scope::user())
+		.map_err(|e| Failure::Other(e.to_string()))?
+		.relation_count();
+	let writable = std::fs::metadata(&path).is_ok_and(|m| !m.permissions().readonly());
+	let report = Report {
+		version: format!("{} · {tables} tables and views", driver.server_version()),
+		user: String::new(),
+		database: list.current,
+		databases: list.databases.into_iter().map(|d| d.name).collect(),
+		identity: None,
+		route: path.display().to_string(),
+		can_write: Some(writable),
+	};
+	Ok((report, None))
 }
 
 /// What a SQL Server login is, can see and can write: the version, `SUSER_SNAME()`, the current database, the

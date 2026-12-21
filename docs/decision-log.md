@@ -480,3 +480,16 @@ environment prefix from `shell.line`'s `env`, translated like the connections fi
 already on WSL's PATH. "Update tern-db" updates the WSL copy and then, once that download is done, the Windows copy; the daily
 check speaks of the older of the two. A failed helper download only means passwords are not remembered; the window still opens.
 db 0.2.8 needs tern-db 0.1.9 for the passwords to be kept.
+
+## DEC-015 - db: "Open SQLite file…" opens one file without saving a connection
+
+**Date:** 2026-12-20
+**Status:** Decided (issue #1)
+
+tern-db 0.1.10 can open a SQLite database (tern-db DEC-050). A connection of `kind = "sqlite"` is listed by **Open database…** like any
+other (its row shows `SQLite · <path> · read-only`). **Open SQLite file…** is for the file you only want to look at: it asks for a path in
+the palette's prompt and runs `tern-db open-file '<path>'` in a tab named after the file, read-only, with nothing written to
+`connections.toml`; a file worth keeping goes in through **Add database connection…**. The path is passed quoted, and tern-db expands a
+leading `~/` itself, because a quoted `~` is not the shell's. A tern-db older than 0.1.10 is told so and not started, since it would
+fail with "unrecognized subcommand". There is no file chooser: Tern's plugin surface offers none, so the prompt takes a typed or pasted
+path (a WSL tab takes a Linux path, as every other command there does).

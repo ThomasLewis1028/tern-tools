@@ -179,11 +179,11 @@ impl Catalog {
 	}
 
 	/// Whether two names are the same name: exactly in PostgreSQL, ignoring case in SQL Server (its names follow the
-	/// database's collation, case-insensitive by default).
+	/// database's collation, case-insensitive by default) and in SQLite.
 	pub fn same(&self, a: &str, b: &str) -> bool {
 		match self.dialect {
 			Dialect::Postgres => a == b,
-			Dialect::TSql => a.to_lowercase() == b.to_lowercase(),
+			Dialect::TSql | Dialect::Sqlite => a.to_lowercase() == b.to_lowercase(),
 		}
 	}
 

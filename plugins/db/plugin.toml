@@ -1,7 +1,7 @@
 schema = 1
 id = "db"
 name = "Database"
-version = "0.2.8"
-description = "Open Databases (every connection in one window), open one connection, add and manage connections in a popup. Downloads tern-db itself when it is not installed."
+version = "0.2.9"
+description = "Open Databases (every connection in one window), open one connection or a SQLite file, add and manage connections in a popup. Downloads tern-db itself when it is not installed."
 icon = "database"
 window = "window.luau"

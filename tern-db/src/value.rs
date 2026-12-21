@@ -110,7 +110,30 @@ fn float_text(f: f64) -> String {
 	}
 }
 
-/// `\x` plus hex of the first [`BYTEA_PREVIEW`] bytes, then `…` and the size when cut.
+/// One CSV field: quoted when it holds a comma, a quote or a line break, and when it is the empty string (so that the
+/// empty string and NULL, which is nothing at all, stay different).
+pub fn csv_field(v: &Value, out: &mut Vec<u8>) {
+	let text = match v {
+		Value::Null => return,
+		Value::Bytes(b) => {
+			let mut s = String::from("0x");
+			for byte in b {
+				s.push_str(&format!("{byte:02X}"));
+			}
+			s
+		}
+		other => other.display(),
+	};
+	if text.is_empty() || text.contains([',', '"', '\n', '\r']) {
+		out.push(b'"');
+		out.extend(text.replace('"', "\"\"").bytes());
+		out.push(b'"');
+	} else {
+		out.extend(text.bytes());
+	}
+}
+
+/// `\\x` plus hex of the first [`BYTEA_PREVIEW`] bytes, then `…` and the size when cut.
 pub fn bytea_text(bytes: &[u8]) -> String {
 	let mut out = String::from("\\x");
 	for b in bytes.iter().take(BYTEA_PREVIEW) {
@@ -506,6 +529,22 @@ fn inet_text(r: &mut Reader<'_>, cidr: bool) -> Result<String, DecodeError> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn csv_fields_quote_only_what_needs_it_and_tell_null_from_empty() {
+		let mut b = Vec::new();
+		for v in [
+			Value::Text("plain".into()),
+			Value::Null,
+			Value::Text(String::new()),
+			Value::Text("a,\"b\"\nc".into()),
+			Value::Bytes(vec![1, 255]),
+		] {
+			csv_field(&v, &mut b);
+			b.push(b'|');
+		}
+		assert_eq!(String::from_utf8(b).unwrap(), "plain||\"\"|\"a,\"\"b\"\"\nc\"|0x01FF|");
+	}
 
 	#[test]
 	fn unix_milliseconds_become_civil_time() {
