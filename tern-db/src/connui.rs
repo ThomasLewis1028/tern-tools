@@ -146,7 +146,7 @@ pub enum Msg {
 	WhereToggle(bool),
 	/// The TLS select changed.
 	SslChange(String),
-	/// The server type select changed (`postgres`, `mssql`).
+	/// The server type select changed (`postgres`, `mssql`, `sqlite`).
 	KindChange(String),
 	/// The SQL Server login method select changed.
 	AuthChange(String),
@@ -156,6 +156,8 @@ pub enum Msg {
 	Trust(bool),
 	/// The read-only switch.
 	ReadOnly(bool),
+	/// SQLite: make the file when it is missing.
+	Create(bool),
 	/// Remember the password in the password store.
 	Remember(bool),
 	/// Fold or unfold "More options".
@@ -287,6 +289,8 @@ struct Form {
 	container: TextBuf,
 	password: TextBuf,
 	read_only: bool,
+	/// SQLite: make the file when it is missing.
+	create: bool,
 	sslmode: SslMode,
 	remember: bool,
 	found: Found,
@@ -330,6 +334,7 @@ impl Form {
 			container: line(),
 			password: line(),
 			read_only: true,
+			create: false,
 			sslmode: SslMode::Prefer,
 			remember: false,
 			found: Found::Idle,
@@ -361,6 +366,7 @@ impl Form {
 		f.user = with(TextBuf::single_line(), &c.user);
 		f.container = with(TextBuf::single_line(), c.container.as_deref().unwrap_or_default());
 		f.read_only = c.read_only;
+		f.create = c.create;
 		f.sslmode = c.sslmode;
 		f.kind = c.kind;
 		f.instance = with(TextBuf::single_line(), c.instance.as_deref().unwrap_or_default());
@@ -387,7 +393,14 @@ impl Form {
 		if self.kind == kind {
 			return;
 		}
-		if self.port.text().trim() == self.kind.default_port().to_string() {
+		// A file has no port: the field keeps what it had for a server type that has one.
+		if !kind.is_file() && !self.kind.is_file() && self.port.text().trim() == self.kind.default_port().to_string() {
+			self.port = with(TextBuf::single_line(), &kind.default_port().to_string());
+		}
+		if kind.is_file() && self.port.text().trim() == self.kind.default_port().to_string() {
+			self.port = with(TextBuf::single_line(), "");
+		}
+		if self.kind.is_file() && self.port.text().trim().is_empty() {
 			self.port = with(TextBuf::single_line(), &kind.default_port().to_string());
 		}
 		self.kind = kind;
@@ -399,6 +412,11 @@ impl Form {
 
 	fn mssql(&self) -> bool {
 		self.kind == Kind::Mssql
+	}
+
+	/// SQLite: a file, with none of what a server has.
+	fn file(&self) -> bool {
+		self.kind.is_file()
 	}
 
 	/// The user field is part of the form: not for Entra, which logs in with a token.
@@ -446,6 +464,9 @@ impl Form {
 
 	/// Whether the person must fill in `f` (and a SQL Server login's database and Entra's user need not be).
 	fn required(&self, f: FormField) -> bool {
+		if self.file() {
+			return matches!(f, FormField::Name | FormField::Database);
+		}
 		match f {
 			FormField::Name => true,
 			FormField::Host => self.shows_host(),
@@ -457,6 +478,9 @@ impl Form {
 
 	/// Whether `f` is drawn under "More options".
 	fn in_more(&self, f: FormField) -> bool {
+		if self.file() {
+			return false;
+		}
 		match f {
 			FormField::Port | FormField::Container | FormField::Instance | FormField::TokenCommand => true,
 			FormField::Database | FormField::User => self.mssql(),
@@ -468,6 +492,10 @@ impl Form {
 	fn tab_stops(&self) -> Vec<FormField> {
 		let mut v = Vec::new();
 		v.push(FormField::Name);
+		if self.file() {
+			v.push(FormField::Database);
+			return v;
+		}
 		if self.shows_host() {
 			v.push(FormField::Host);
 		}
@@ -523,6 +551,17 @@ impl Form {
 
 	/// The connection the form describes, or what is wrong with it.
 	fn to_connection(&self) -> Result<Connection, (Option<String>, String)> {
+		if self.file() {
+			let c = Connection::file(self.name.text().trim(), self.database.text().trim(), self.read_only, self.create);
+			connedit::check(&c).map_err(|(field, message)| {
+				// The file's path is `path` in the configuration and the Database field here.
+				(
+					field.map(|f| if f == "path" { "database".to_owned() } else { f }),
+					message.replacen("path ", "file ", 1),
+				)
+			})?;
+			return Ok(c);
+		}
 		let container = Some(self.container.text().trim().to_owned()).filter(|c| !c.is_empty() && !self.mssql());
 		let host = if container.is_some() {
 			"localhost".to_owned()
@@ -559,6 +598,7 @@ impl Form {
 			encrypt: mssql.then_some(self.encrypt),
 			trust_server_certificate: mssql.then_some(self.trust),
 			token_command: if mssql && self.auth == Auth::Entra { some(&self.token_command) } else { None },
+			create: false,
 			visibility: self.visibility.clone(),
 		};
 		connedit::check(&c)?;
@@ -752,7 +792,11 @@ impl Ui {
 				}
 			}
 			Msg::KindChange(v) => {
-				self.form.set_kind(if v == "mssql" { Kind::Mssql } else { Kind::Postgres });
+				self.form.set_kind(match v.as_str() {
+					"mssql" => Kind::Mssql,
+					"sqlite" => Kind::Sqlite,
+					_ => Kind::Postgres,
+				});
 			}
 			Msg::AuthChange(v) => {
 				self.form.auth = match v.as_str() {
@@ -784,7 +828,20 @@ impl Ui {
 				};
 				self.form.touched();
 			}
-			Msg::ReadOnly(on) => self.form.read_only = on,
+			Msg::ReadOnly(on) => {
+				self.form.read_only = on;
+				// A read-only connection cannot make the file.
+				if on {
+					self.form.create = false;
+				}
+			}
+			Msg::Create(on) => {
+				self.form.create = on;
+				if on {
+					self.form.read_only = false;
+				}
+				self.form.touched();
+			}
 			Msg::Remember(on) => self.form.remember = on,
 			Msg::More => self.form.more = !self.form.more,
 			Msg::Discover => self.discover(),
@@ -1499,7 +1556,14 @@ impl Ui {
 					TableRow::new(format!("r{i}"))
 						.cell("name", spans![ui::span(c.name.clone()).style("strong")])
 						.cell("where", spans![where_text(c)])
-						.cell("db", spans![format!("{} · {}", c.database, c.user)])
+						.cell(
+							"db",
+							spans![if c.kind.is_file() {
+								c.database.clone()
+							} else {
+								format!("{} · {}", c.database, c.user)
+							}],
+						)
 						.cell("mode", spans![if c.read_only { "read-only" } else { "read-write" }])
 						.cell("test", spans![ui::span(test).style(tone)]),
 				);
@@ -1559,6 +1623,7 @@ impl Ui {
 					.value(f.kind.key())
 					.option(SelectOption::new("postgres", Kind::Postgres.label()))
 					.option(SelectOption::new("mssql", Kind::Mssql.label()))
+					.option(SelectOption::new("sqlite", Kind::Sqlite.label()))
 					.on_change(|c| Msg::KindChange(c.value.as_str().unwrap_or("postgres").to_owned()).into()),
 			),
 		);
@@ -1572,6 +1637,9 @@ impl Ui {
 			.key("required"),
 		);
 		col = col.child(self.field(FormField::Name, "Name", Some("how it is listed and opened"), &problems));
+		if f.file() {
+			return self.file_content(col, &problems);
+		}
 		col = col.child(self.where_field());
 		if f.where_ != WHERE_DIRECT || f.mssql() {
 			col = col.child(self.discovery());
@@ -1604,6 +1672,36 @@ impl Ui {
 				.on_change(|c| Msg::ReadOnly(c.value.as_bool().unwrap_or(true)).into()),
 		);
 		col = col.child(self.more_options(&problems));
+		if let Some(e) = &f.error {
+			col = col.child(ui::card().key("error").tone("error").icon("warn").head("Not saved").meta(e.clone()));
+		}
+		col.child(self.test_card()).into()
+	}
+
+	/// What a SQLite connection asks for: the file, whether it may write, whether a missing file is made. No host, login,
+	/// tunnel or password.
+	fn file_content(&self, mut col: ui::Col<Wire>, problems: &[(Option<FormField>, String)]) -> Node<Wire> {
+		let f = &self.form;
+		col = col.child(self.field(
+			FormField::Database,
+			"File",
+			Some("the path of the database file on this machine: absolute, or starting with ~/"),
+			problems,
+		));
+		col = col.child(
+			ui::switch("Read-only")
+				.key("readonly")
+				.hint("The engine refuses every write on this connection. Writes can be allowed per session later.")
+				.on(f.read_only)
+				.on_change(|c| Msg::ReadOnly(c.value.as_bool().unwrap_or(true)).into()),
+		);
+		col = col.child(
+			ui::switch("Create the file if it is missing")
+				.key("create")
+				.hint("Makes a new, empty database at the path (turns Read-only off). Off: a missing file is an error, so a typo cannot make a database.")
+				.on(f.create)
+				.on_change(|c| Msg::Create(c.value.as_bool().unwrap_or(false)).into()),
+		);
 		if let Some(e) = &f.error {
 			col = col.child(ui::card().key("error").tone("error").icon("warn").head("Not saved").meta(e.clone()));
 		}
@@ -2032,7 +2130,13 @@ impl Ui {
 		let mut card = ui::card().key("test").icon("plug").head("Test connection");
 		match &f.test {
 			TestState::Idle => {
-				card = card.meta("opens the tunnel, logs in and asks the server who it is; nothing is saved").end(run);
+				card = card
+					.meta(if f.file() {
+						"opens the file and reads its schema; nothing is saved"
+					} else {
+						"opens the tunnel, logs in and asks the server who it is; nothing is saved"
+					})
+					.end(run);
 			}
 			TestState::Running(step) => {
 				card = card.status("running").meta(step.clone()).end(run.busy(true));
@@ -2085,9 +2189,18 @@ impl Ui {
 					.tone("success")
 					.icon("check")
 					.head(format!("Connected: {}", probe::short_version(&r.version)))
-					.meta(format!("{} {}", r.user, r.route))
+					.meta(if f.file() { r.route.clone() } else { format!("{} {}", r.user, r.route) })
 					.end(run)
-					.child({
+					.child(if f.file() {
+						ui::kv().key("facts").item("File", r.route.clone()).item("Version", r.version.clone()).item(
+							"Can write",
+							if r.can_write == Some(true) {
+								"yes: the file can be written".to_owned()
+							} else {
+								"no: the file is read-only on disk".to_owned()
+							},
+						)
+					} else {
 						let mut kv = ui::kv()
 							.key("facts")
 							.item("Logged in as", r.user.clone())
@@ -2148,6 +2261,9 @@ fn problem_summary(problems: &[(Option<FormField>, String)]) -> String {
 
 /// "via ds1 · localhost:5105", "container wiki-js-db-1 via ds1".
 fn where_text(c: &Connection) -> String {
+	if c.kind.is_file() {
+		return "SQLite file on this machine".to_owned();
+	}
 	let route = c.ssh.as_ref().map_or_else(|| "this machine".to_owned(), |a| format!("via {a}"));
 	match &c.container {
 		Some(name) => format!("container {name} {route}"),
@@ -2297,6 +2413,7 @@ mod tests {
 			encrypt: None,
 			trust_server_certificate: None,
 			token_command: None,
+			create: false,
 			visibility: Visibility::default(),
 		};
 		let f = Form::of(&c);
@@ -2468,6 +2585,7 @@ mod tests {
 			encrypt: None,
 			trust_server_certificate: None,
 			token_command: None,
+			create: false,
 			visibility: Visibility::default(),
 		};
 		assert!(!Form::of(&base).more, "everything is at its default: nothing to show");
@@ -2477,5 +2595,61 @@ mod tests {
 		chosen.visibility.databases = Some(vec!["a".to_owned()]);
 		chosen.visibility.schemas.insert("a".to_owned(), vec!["s".to_owned()]);
 		assert_eq!(Form::of(&chosen).to_connection().unwrap(), chosen, "editing the form does not lose the choice");
+	}
+
+	#[test]
+	fn a_sqlite_form_asks_for_a_name_and_a_file_and_nothing_a_server_has() {
+		let mut f = Form::new();
+		f.set_kind(Kind::Sqlite);
+		assert_eq!(f.tab_stops(), [FormField::Name, FormField::Database]);
+		assert!(f.required(FormField::Database) && !f.required(FormField::Host) && !f.required(FormField::User));
+		f.attempted = true;
+		assert_eq!(
+			f.problems().into_iter().map(|(f, _)| f).collect::<Vec<_>>(),
+			[Some(FormField::Name), Some(FormField::Database)]
+		);
+		f.name = with(TextBuf::single_line(), "app");
+		f.database = with(TextBuf::single_line(), "  /data/app.db ");
+		f.host = with(TextBuf::single_line(), "ignored");
+		f.user = with(TextBuf::single_line(), "ignored");
+		let c = f.to_connection().unwrap();
+		assert_eq!(
+			(c.kind, c.database.as_str(), c.host.as_str(), c.port, c.user.as_str()),
+			(Kind::Sqlite, "/data/app.db", "localhost", 0, "")
+		);
+		assert!(c.read_only && !c.create && c.ssh.is_none() && c.container.is_none());
+		assert_eq!(Form::of(&c).to_connection().unwrap(), c);
+		// A relative path is the form's problem, named at the field the person sees.
+		f.database = with(TextBuf::single_line(), "app.db");
+		f.database.clear();
+		f.database.insert("app.db");
+		let (at, why) = f.to_connection().unwrap_err();
+		assert_eq!(at.as_deref(), Some("database"));
+		assert!(why.contains("absolute path"), "{why}");
+	}
+
+	#[test]
+	fn making_the_file_needs_writing_and_read_only_cannot_make_it() {
+		let mut ui = Ui::new(std::env::temp_dir().join("tern-db-connui-create.toml"), None, &Start::Add, vec![]);
+		ui.update(Msg::KindChange("sqlite".to_owned()));
+		assert!(ui.form.read_only && !ui.form.create);
+		ui.update(Msg::Create(true));
+		assert!(ui.form.create && !ui.form.read_only, "making a file turns read-only off");
+		ui.update(Msg::ReadOnly(true));
+		assert!(ui.form.read_only && !ui.form.create, "and read-only turns making it off");
+	}
+
+	#[test]
+	fn the_port_follows_the_server_type_through_a_file() {
+		let mut f = Form::new();
+		f.set_kind(Kind::Sqlite);
+		f.set_kind(Kind::Mssql);
+		assert_eq!(f.port.text(), "1433", "leaving a file gives the server's port back");
+		let mut f = Form::new();
+		f.port = with(TextBuf::single_line(), "");
+		f.port.insert("5115");
+		f.set_kind(Kind::Sqlite);
+		f.set_kind(Kind::Postgres);
+		assert_eq!(f.port.text(), "5115", "a port the person chose survives a detour through a file");
 	}
 }

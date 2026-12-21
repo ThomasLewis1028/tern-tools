@@ -20,7 +20,7 @@ pub enum Kind {
 	Word,
 	/// A number.
 	Number,
-	/// `"quoted identifier"`.
+	/// `"quoted identifier"`, `[bracketed]`, `` `backticked` ``.
 	QuotedIdent,
 	/// `'string'`, `E'string'`.
 	Str,
@@ -34,7 +34,7 @@ pub enum Kind {
 	Semicolon,
 	/// T-SQL's `GO [n]` on a line of its own: the client-side end of a batch.
 	Go,
-	/// `$1`.
+	/// `$1`; SQLite's `?`, `?1`, `:name`, `@name`, `$name`.
 	Param,
 	/// Any other single character (`.`, `,`, `(`, `*`, …).
 	Punct,
@@ -73,6 +73,7 @@ pub fn lex(dialect: Dialect, chars: &[char]) -> Vec<Token> {
 	match dialect {
 		Dialect::Postgres => lex_pg(chars),
 		Dialect::TSql => lex_tsql(chars),
+		Dialect::Sqlite => lex_sqlite(chars),
 	}
 }
 
@@ -285,6 +286,93 @@ fn lex_tsql(chars: &[char]) -> Vec<Token> {
 		if kind != Kind::Space {
 			line_start = false;
 		}
+		out.push(Token { kind, start, end, closed });
+		i = end;
+	}
+	out
+}
+
+/// SQLite: `'…'`, `"…"`, `` `…` `` and `[…]` names, `--` and `/* */` comments (which do not nest), `?`, `?NNN`, `:name`, `@name`
+/// and `$name` parameters. A BLOB literal `x'…'` is a string with a word for a prefix.
+fn lex_sqlite(chars: &[char]) -> Vec<Token> {
+	let n = chars.len();
+	let mut out = Vec::new();
+	let mut i = 0;
+	while i < n {
+		let c = chars[i];
+		let start = i;
+		let (kind, end, closed) = if c.is_whitespace() {
+			let mut j = i + 1;
+			while j < n && chars[j].is_whitespace() {
+				j += 1;
+			}
+			(Kind::Space, j, true)
+		} else if c == '-' && chars.get(i + 1) == Some(&'-') {
+			let mut j = i + 2;
+			while j < n && chars[j] != '\n' {
+				j += 1;
+			}
+			(Kind::LineComment, j, true)
+		} else if c == '/' && chars.get(i + 1) == Some(&'*') {
+			let mut j = i + 2;
+			let mut closed = false;
+			while j < n {
+				if chars[j] == '*' && chars.get(j + 1) == Some(&'/') {
+					j += 2;
+					closed = true;
+					break;
+				}
+				j += 1;
+			}
+			(Kind::BlockComment, j, closed)
+		} else if c == '\'' {
+			let (j, closed) = quoted(chars, i, '\'', false);
+			(Kind::Str, j, closed)
+		} else if c == '"' || c == '`' {
+			let (j, closed) = quoted(chars, i, c, false);
+			(Kind::QuotedIdent, j, closed)
+		} else if c == '[' {
+			// No `]]` escape in SQLite: the first `]` ends it.
+			let mut j = i + 1;
+			while j < n && chars[j] != ']' {
+				j += 1;
+			}
+			let closed = j < n;
+			(Kind::QuotedIdent, if closed { j + 1 } else { n }, closed)
+		} else if c == ';' {
+			(Kind::Semicolon, i + 1, true)
+		} else if c == '?' {
+			let mut j = i + 1;
+			while j < n && chars[j].is_ascii_digit() {
+				j += 1;
+			}
+			(Kind::Param, j, true)
+		} else if matches!(c, ':' | '@' | '$') && chars.get(i + 1).is_some_and(|d| is_word_start(*d)) {
+			let mut j = i + 1;
+			while j < n && is_word_char(chars[j]) {
+				j += 1;
+			}
+			(Kind::Param, j, true)
+		} else if c.is_ascii_digit() {
+			let mut j = i + 1;
+			while j < n && (chars[j].is_alphanumeric() || chars[j] == '_' || chars[j] == '.') {
+				j += 1;
+			}
+			(Kind::Number, j, true)
+		} else if is_word_start(c) {
+			let mut j = i + 1;
+			while j < n && is_word_char(chars[j]) {
+				j += 1;
+			}
+			if j == i + 1 && (c == 'x' || c == 'X') && chars.get(j) == Some(&'\'') {
+				let (k, closed) = quoted(chars, j, '\'', false);
+				(Kind::Str, k, closed)
+			} else {
+				(Kind::Word, j, true)
+			}
+		} else {
+			(Kind::Punct, i + 1, true)
+		};
 		out.push(Token { kind, start, end, closed });
 		i = end;
 	}
@@ -717,6 +805,33 @@ mod tests {
 		assert_eq!(
 			super::redact_passwords(TS, "CREATE LOGIN bob WITH PASSWORD = N'hunter2', CHECK_POLICY = OFF"),
 			"CREATE LOGIN bob WITH PASSWORD = '***', CHECK_POLICY = OFF"
+		);
+	}
+
+	const LITE: Dialect = Dialect::Sqlite;
+
+	#[test]
+	fn sqlite_names_strings_and_comments_hide_separators() {
+		let sql = "select \"a;b\", `c;d`, [e;f], 'g;h', x'0a;' from t; -- ; here\n/* a ; /* not nested */ select 2";
+		let chars: Vec<char> = sql.chars().collect();
+		let stmts = super::statements(LITE, &chars);
+		assert_eq!(stmts.len(), 2, "{stmts:?}");
+		assert_eq!(text_of(&chars, stmts[1]), "select 2");
+		// `]` ends a bracketed name even after `]`, and a block comment ends at the first `*/`.
+		let sql = "select [a]]; select 1 /* x /* y */ ; select 2";
+		let chars: Vec<char> = sql.chars().collect();
+		let stmts = super::statements(LITE, &chars);
+		assert_eq!(stmts.len(), 3, "{stmts:?}");
+	}
+
+	#[test]
+	fn sqlite_parameters_are_one_token_and_a_leading_word_is_found() {
+		let chars: Vec<char> = "select ?, ?12, :name, @v, $w from t".chars().collect();
+		let params = lex(LITE, &chars).iter().filter(|t| t.kind == Kind::Param).count();
+		assert_eq!(params, 5);
+		assert_eq!(
+			super::leading_words(LITE, "  /* c */ create unique index i on t(a)", 3),
+			["CREATE", "UNIQUE", "INDEX"]
 		);
 	}
 }

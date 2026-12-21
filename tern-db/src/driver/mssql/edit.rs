@@ -17,7 +17,7 @@ use crate::catalog::RelKind;
 use crate::dialect::Dialect;
 use crate::driver::{Edited, ExportDone, Progress, Request};
 use crate::edit::{FieldKind, Generated, KeyKind, RowCheck, RowData, TableColumn, TableInfo};
-use crate::value::Value;
+use crate::value::{Value, csv_field};
 
 const D: Dialect = Dialect::TSql;
 
@@ -638,29 +638,6 @@ pub async fn describe(client: &mut Tds, database: &str, oid: u32) -> Result<Tabl
 
 // ---- export ---------------------------------------------------------------------------------------------------
 
-/// One CSV field: quoted when it holds a comma, a quote or a line break, and when it is the empty string (so that the
-/// empty string and NULL, which is nothing at all, stay different).
-fn csv_field(v: &Value, out: &mut Vec<u8>) {
-	let text = match v {
-		Value::Null => return,
-		Value::Bytes(b) => {
-			let mut s = String::from("0x");
-			for byte in b {
-				s.push_str(&format!("{byte:02X}"));
-			}
-			s
-		}
-		other => other.display(),
-	};
-	if text.is_empty() || text.contains([',', '"', '\n', '\r']) {
-		out.push(b'"');
-		out.extend(text.replace('"', "\"\"").bytes());
-		out.push(b'"');
-	} else {
-		out.extend(text.bytes());
-	}
-}
-
 /// Streams the first result set of `request.sql` as CSV with a header: every row, client-side, in the read-only
 /// wrapper.
 pub async fn export(
@@ -844,21 +821,5 @@ mod tests {
 			matches!(param(&ts, Some("2026-12-10 13:45:00")), Ok(Param::Text(Some(s))) if s == "2026-12-10T13:45:00")
 		);
 		assert_eq!(cast(1, &ts), "CONVERT(datetime2(7), @P1, 126)");
-	}
-
-	#[test]
-	fn csv_fields_quote_only_what_needs_it_and_tell_null_from_empty() {
-		let mut b = Vec::new();
-		for v in [
-			Value::Text("plain".into()),
-			Value::Null,
-			Value::Text(String::new()),
-			Value::Text("a,\"b\"\nc".into()),
-			Value::Bytes(vec![1, 255]),
-		] {
-			csv_field(&v, &mut b);
-			b.push(b'|');
-		}
-		assert_eq!(String::from_utf8(b).unwrap(), "plain||\"\"|\"a,\"\"b\"\"\nc\"|0x01FF|");
 	}
 }

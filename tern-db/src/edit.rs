@@ -254,6 +254,14 @@ pub fn plan(shape: &Shape, table: Arc<TableInfo>) -> Result<Plan, String> {
 	for &k in &table.key {
 		match cols.iter().position(|&c| c == k) {
 			Some(at) => key_at.push(at),
+			// A system column (SQLite's row id) is not in `SELECT *`: it has to be asked for.
+			None if table.columns[k].attnum < 0 => {
+				let name = &table.columns[k].name;
+				return Err(format!(
+					"{} has no key to find a row by: add {name} to the SELECT (SELECT {name}, …)",
+					table.name
+				));
+			}
 			None => return Err(format!("key column {} isn't in the result", table.columns[k].name)),
 		}
 	}

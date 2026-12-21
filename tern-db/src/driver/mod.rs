@@ -1,6 +1,6 @@
 //! The database driver seam: what the app needs from an engine.
 //!
-//! PostgreSQL and SQL Server are the engines; each is an implementation of [`Driver`]. A statement runs through
+//! PostgreSQL, SQL Server and SQLite are the engines; each is an implementation of [`Driver`]. A statement runs through
 //! [`Driver::execute`], which keeps the statement's cursor open between pages: the driver hands each page to a
 //! [`Sink`] and the sink says whether to fetch the next one, so "Load more" continues the same portal (or the same
 //! TDS stream) instead of re-running the query. A SQL Server batch can produce several result sets: the sink is
@@ -9,10 +9,12 @@
 //! A connection reaches every database of its server, and the engines differ in how. A SQL Server connection
 //! changes database with `USE` (or, on Azure SQL Database, logs in again). A PostgreSQL connection cannot: a
 //! database is a login of its own, so [`Sessions`] keeps one open session per database, each with its own
-//! transaction and session state, and logs in to another with the first login's password (DEC-042).
+//! transaction and session state, and logs in to another with the first login's password (DEC-042). A SQLite
+//! connection is a file: it has one session, whatever database is asked for.
 
 pub mod mssql;
 pub mod postgres;
+pub mod sqlite;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -117,7 +119,8 @@ pub struct Request {
 	pub sql: String,
 	/// Rows per page.
 	pub page_size: usize,
-	/// Run read-only: in a READ ONLY transaction (PostgreSQL), or in `BEGIN TRAN … ROLLBACK` (SQL Server).
+	/// Run read-only: in a READ ONLY transaction (PostgreSQL), in `BEGIN TRAN … ROLLBACK` (SQL Server), or with
+	/// `PRAGMA query_only` on (SQLite).
 	pub read_only: bool,
 	/// The database to run in, for an engine whose connection can change database (SQL Server); `None` is the
 	/// connection's own. A PostgreSQL session is already in its database: [`Sessions`] picks the session, and the
@@ -430,7 +433,7 @@ impl Remote {
 	pub fn session_database<'a>(&'a self, database: Option<&'a str>) -> &'a str {
 		match self.target.connection.kind {
 			Kind::Postgres => database.filter(|d| !d.is_empty()).unwrap_or_else(|| self.target.database()),
-			Kind::Mssql => "",
+			Kind::Mssql | Kind::Sqlite => "",
 		}
 	}
 }
@@ -484,7 +487,7 @@ impl Sessions {
 		if !self.open.contains_key(key) {
 			let driver = match self.remote.target.connection.kind {
 				Kind::Postgres => self.remote.in_database(Some(key)).connect()?,
-				Kind::Mssql => self.remote.connect()?,
+				Kind::Mssql | Kind::Sqlite => self.remote.connect()?,
 			};
 			self.open.insert(key.to_owned(), Open { driver, used: Instant::now() });
 		}
@@ -519,6 +522,7 @@ pub fn connect(target: &Target, password: Option<&str>) -> Result<Box<dyn Driver
 	match target.connection.kind {
 		Kind::Postgres => postgres::connect(target, password).map(|d| Box::new(d) as Box<dyn Driver>),
 		Kind::Mssql => mssql::connect(target, password).map(|d| Box::new(d) as Box<dyn Driver>),
+		Kind::Sqlite => sqlite::connect(target, password).map(|d| Box::new(d) as Box<dyn Driver>),
 	}
 }
 
@@ -543,6 +547,7 @@ mod tests {
 			encrypt: None,
 			trust_server_certificate: None,
 			token_command: None,
+			create: false,
 			visibility: crate::config::Visibility::default(),
 		};
 		Remote { target: Target::new(connection, None), password: Some("pw".into()) }
@@ -566,6 +571,13 @@ mod tests {
 		let s = Sessions::new(r);
 		assert!(s.is_first(None) && s.is_first(Some("postgres")) && s.is_first(Some("")));
 		assert!(!s.is_first(Some("klods")));
+	}
+
+	#[test]
+	fn a_sqlite_connection_has_one_session_whatever_database_is_asked_for() {
+		let r = remote(Kind::Sqlite, "/tmp/a.db");
+		assert_eq!((r.session_database(None), r.session_database(Some("a.db"))), ("", ""));
+		assert!(Sessions::new(r).is_first(Some("a.db")));
 	}
 
 	#[test]

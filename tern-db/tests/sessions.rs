@@ -35,6 +35,7 @@ fn postgres() -> Remote {
 		encrypt: None,
 		trust_server_certificate: None,
 		token_command: None,
+		create: false,
 		visibility: tern_db::config::Visibility::default(),
 	};
 	Remote { target: Target::new(connection, None), password: Some(env("TERN_DB_TEST_PASSWORD", "secret")) }
@@ -57,6 +58,7 @@ fn mssql() -> Remote {
 		encrypt: Some(Encrypt::Required),
 		trust_server_certificate: Some(true),
 		token_command: None,
+		create: false,
 		visibility: tern_db::config::Visibility::default(),
 	};
 	Remote {

@@ -1249,3 +1249,53 @@ file (never); a PowerShell `CredRead` script (a slow start for each call, and P/
 
 **Not proven here:** a real Credential Manager round trip from WSL; it needs Thomas's laptop. The tests use a stub helper script
 and an in-memory store.
+
+## DEC-050 - SQLite: a third engine, a file with no login, enforced read-only, edits matched by key and a `quote()` token
+
+**Date:** 2026-12-20
+**Status:** Decided (issue #1)
+
+`kind = "sqlite"` opens a database file. It is a [`Driver`] like the other two (`driver/sqlite.rs`, `rusqlite` with SQLite built in),
+and everything above the seam is the existing code with a `Dialect::Sqlite`: quoting (`"x"`, names compared without ASCII case),
+the lexer (`'…'`, `"…"`, `` `…` ``, `[…]`, non-nesting `/* */`, `?` `:n` `@n` `$n` parameters), the write classifier and the
+completion/sidebar rules. A connection is a file, so the configuration has `path` (stored in `Connection::database`, which keeps every
+struct and test that builds a connection) and `create`; the fields of a server are *refused by name*, as the other kinds refuse each
+other's. `path` must be absolute or `~/`: a relative one depends on where the program started. `create` is opt-in and needs
+`read_only = false`, so a typo is an error and not an empty database.
+
+**Library.** `rusqlite` with `bundled`: the binary stays one file with nothing installed, as the README promises (one native binary, no runtime). The cost is
+a C compiler at build time, which `ring` already needs (the release job installs `musl-gcc` for it). System `libsqlite3` rejected: it
+breaks "copy the binary to another machine", and the feature set (`RETURNING`, `pragma_*` table functions, `sqlite3_column_table_name`)
+needs a recent SQLite. `column_metadata` and `column_decltype` are what tell a result column's table and declared type.
+This does not reverse the history decision above ("SQLite - rejected" for the history files): that was about 1,000 lines of
+bookkeeping; this is a database a person asks to open.
+
+**Read-only is the engine's, not a guess.** `PRAGMA query_only` is set before *every* statement from the request, so a read-only connection
+cannot write whatever the SQL says, "Allow writes" lifts it per session, and `PRAGMA query_only = OFF` inside a read-only statement lasts
+only until the next one. The file is opened read-write regardless (falling back to read-only when the file is not writable), because
+opening it read-only would make "Allow writes" impossible. Exports always run with it on. No client-side classifier gates the worker
+(`guards_client_side` is false); the classifier is only the "confirm writes" prompt's.
+
+**Identity across handles.** The console, catalog, editing and export threads each hold their own handle on the file. A table is identified
+by its `rowid` in `sqlite_schema`, which every handle sees alike (a per-handle counter would not survive the worker's
+re-login or the editing thread's own session). `ATTACH`ed databases exist only in the console's handle, so the catalog and the editor
+cover `main` only; the sidebar's database is the file's name and its schema is `main`.
+
+**Editing.** The key is the primary key (composite, also `WITHOUT ROWID`), else the smallest unique index of `NOT NULL` columns, else the
+row id as a hidden column (attribute number −1, so a result has to ask for it: `SELECT rowid, *`, which the card says). SQLite has no
+row version, so a row also matches a token, `quote(c1) || ',' || quote(c2) …` over every column: the same literal text only for the same
+type and value, computed by SQLite from the row as it is now and compared with what was read, the equivalent of `xmin` and of SQL Server's
+hash (DEC-036) without a hash function. Updates, inserts and deletes are single statements with `RETURNING`, so the row comes back as
+stored. `BLOB` columns are read-only in the card. SQLite reports the table *behind* a view's columns, which would make a view look
+editable: the statement's own first `FROM` relation is looked up, and a view is the source when it names one.
+
+**Reading.** One page to the display cap (not 500 and "Load more"), because an open SQLite statement holds the read lock that blocks every
+other program's writes in the default journal mode; the cursor is let go as soon as the page is read. A statement waits five seconds for a
+lock, then fails with `SQLITE_BUSY` and a hint. Cancel is `sqlite3_interrupt` on a handle taken from the driver.
+
+**Not done.** A file chooser: the form takes a path (Tern's surface has none), and the plugin's **Open SQLite file…** asks for one the same
+way. Attached databases in the sidebar. Encrypted databases (SQLCipher), loadable extensions, bind parameters in the console.
+
+**Proven here:** the driver, the worker, the editing thread, the catalog thread's calls and the window's connect-to-sidebar path against real
+files in `tests/sqlite.rs` and `app.rs`, with no server (so CI runs them). Not proven: a Windows or musl build of the bundled SQLite
+(the release job will); a file on a network share, where SQLite's locking is unreliable by its own documentation.

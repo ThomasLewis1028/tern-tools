@@ -5,7 +5,7 @@
 
 [[connection]]
 name = "inventory (db1)"           # unique; what `tern-db open` and the picker call it
-kind = "postgres"              # the only engine so far (default)
+kind = "postgres"              # "postgres" (default), "mssql" or "sqlite"
 ssh = "db1"                    # optional: an alias from ~/.ssh/config to tunnel through
 host = "localhost"             # as seen from the ssh host (or from here without `ssh`); default "localhost"
 port = 5432                    # default 5432
@@ -30,6 +30,14 @@ sslmode = "prefer"             # "disable", "prefer" (default) or "require"
 # database = "scratch"
 # user = "me"
 # read_only = false
+
+# A SQLite file on this machine (see the README, "SQLite"): no host, login or tunnel.
+# [[connection]]
+# name = "app data"
+# kind = "sqlite"
+# path = "~/data/app.db"          # absolute, or starting with ~/
+# read_only = true                # default true: the engine refuses writes (PRAGMA query_only)
+# create = false                  # true makes the file when it is missing; needs read_only = false
 
 # SQL Server / Azure SQL (see the README, "SQL Server and Azure SQL").
 # [[connection]]

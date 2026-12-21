@@ -1,7 +1,7 @@
 # tern-db
 
 A database client that runs in a [Tern](https://tern.so) pane and draws itself through the Tern Surface Protocol:
-a SQL editor, results in Tern's native table, errors in cards, native light and dark themes. PostgreSQL and SQL Server / Azure SQL, on Linux and Windows.
+a SQL editor, results in Tern's native table, errors in cards, native light and dark themes. PostgreSQL, SQL Server / Azure SQL and SQLite files, on Linux, macOS and Windows.
 
 It is one package of [tern-tools](../README.md); its Tern plugin is [`plugins/db`](../plugins/db). See
 [docs/decision-log.md](docs/decision-log.md) for why it is built the way it is.
@@ -25,7 +25,8 @@ The plugin looks for the binary on your login shell's `PATH`, then in `~/.cargo/
 then in the checkout's `target/release`, so `cargo build --release` is enough while developing. Without the plugin, run
 `tern-db` (all connections) or `tern-db open 'connection name'` in any Tern pane.
 
-Everything the program links is Rust (TLS is rustls). The Linux release is a fully static musl build that runs on any
+Everything the program links is Rust (TLS is rustls) except SQLite, whose C source is compiled into the binary: there is no
+library to install, and building needs a C compiler (as `ring` already does). The Linux release is a fully static musl build that runs on any
 distribution; a `cargo install` build on Linux needs only glibc.
 
 ### Without a console: `--tsp-stdio`
@@ -392,6 +393,63 @@ the instances the host announces on UDP 1434 (SQL Browser; not through an ssh tu
 **Test connection** logs in and shows the version, the login, the databases it can open and **Can write: yes / no**
 (sysadmin, or `INSERT`/`UPDATE`/`DELETE`/`CREATE TABLE`/`ALTER` on the current database).
 
+## SQLite
+
+`kind = "sqlite"` opens a SQLite database **file** on this machine. There is no server, login, password, tunnel or TLS, so
+none of those fields apply and each is refused with its name. The window, the editor, result tabs, export and row editing work
+as they do for the other engines; this section is what differs.
+
+```toml
+[[connection]]
+name = "app data"
+kind = "sqlite"
+path = "~/Library/Application Support/App/data.db"   # absolute, or starting with ~/
+read_only = true                                      # default true
+# create = true                                       # make the file when it is missing; needs read_only = false
+```
+
+`path` must be absolute (or start with `~/`): a relative one would depend on where the program happened to start. A missing
+file is an error, so a typo cannot make an empty database; `create = true` (the form's **Create the file if it is missing**,
+which turns Read-only off) makes one. A file that is not a database is refused when it is opened.
+
+**Open one file without a connection:** `tern-db open-file PATH` (the plugin's **Open SQLite file…**) opens it alone, read-only
+unless `--write`, and saves nothing. **Add** it from the form (**Server type: SQLite**) to keep it.
+
+- **Read-only is enforced by SQLite.** Before every statement tern-db sets `PRAGMA query_only`, from the connection's
+  read-only state, so writes fail with `SQLITE_READONLY` ("attempt to write a readonly database") whatever the statement says;
+  *Allow writes this session* lifts it. A statement that turns the pragma off does not carry over: the next one sets it again.
+  Exports always run read-only. Confirming writes (above) classifies statements the same way as for the others: `SELECT`,
+  `VALUES`, `EXPLAIN`, a `WITH` that ends in a `SELECT`, and the reporting pragmas (`table_info`, `user_version`…) are reads;
+  `PRAGMA user_version = 3`, `ATTACH`, `VACUUM`, `BEGIN` and `COMMIT` are not.
+- **One database, one schema.** The sidebar shows the file's name, with the schema `main`: tables, views, columns and
+  indexes (SQLite's own `sqlite_*` tables behind **System**). `ATTACH DATABASE` works in the console's session; the sidebar
+  and the row editor use handles of their own and do not see attached files. A table is `main.name`, so there is no
+  schema to qualify.
+- **Types are what the file holds.** A column can hold any type, so a cell shows its stored value: whole numbers are exact
+  to 64 bits, `BLOB`s are `\x…`, and `NULL` is `NULL`. The declared type only styles it: `BOOLEAN` shows `true`/`false` for 0 and
+  1, `DATE`/`DATETIME`/`TIMESTAMP` are times, `JSON` is JSON, `INT…` and the like are numbers.
+- **Cancel** interrupts the statement (`sqlite3_interrupt`); the connection stays usable. A statement waits up to five seconds
+  for another program's lock and then fails with `SQLITE_BUSY` ("database is locked"), with a hint.
+- **No "Load more".** A result is read to the display cap (2,000 rows) in one go, so the open statement does not hold the
+  file's read lock, which in the default journal mode blocks other programs' writes, while you read.
+- **Statements run one at a time** (`;` ends one, as in the console), and a bind parameter (`?`, `:name`) is refused.
+
+### Editing rows in SQLite
+
+A result is editable when it is one table's columns and tern-db can tell which row is which. The key is, in order: the primary
+key (every column of a composite one, in key order; also on `WITHOUT ROWID` tables), the smallest unique index whose columns are
+all `NOT NULL`, or the **row id**. A table that has only the row id does not show it in `SELECT *`, so the card says so: select it
+(`SELECT rowid, * FROM t`). `INTEGER PRIMARY KEY` is the row id, and a new row takes the next number when the field is left empty.
+A column called `rowid` moves the row id to `oid` (then `_rowid_`).
+
+A view is never editable, even though SQLite reports the table behind its columns: tern-db looks at the statement's `FROM`.
+
+SQLite has no row version, so a row is matched by its key **and** by a token: `quote()` of every column, i.e. the row must still
+hold the values it held when the card read it. Someone else's change (another program, another window) is a conflict and nothing
+is written, as for the other engines. `BLOB` columns are read-only in the card. Values are bound as parameters: whole numbers,
+floats and flags typed, the rest as text for the column's affinity to settle; the history keeps the statement with its `?n`
+placeholders and never a value (DEC-050).
+
 ## On Windows
 
 tern-db builds and runs on Windows (x86_64) inside Tern's ConPTY, which Tern speaks TSP through (OSC 877 on the way in).
@@ -668,7 +726,7 @@ until the rest is loaded or the next statement runs. A session uses up to four c
 
 ```sh
 cargo build --release
-cargo test                                   # unit tests, no database needed
+cargo test                                   # unit tests and the SQLite tests (real files in the temp folder); no server needed
 ```
 
 The integration tests need a PostgreSQL and are ignored by default:
@@ -746,7 +804,7 @@ harness delivers Ctrl chords with the `meta` modifier; tern-db accepts either.
 | `src/keystore.rs` | the password stores (Secret Service / Keychain / Credential Manager, and the Windows helper for WSL) and `tern-db secret` |
 | `src/wsl.rs` | WSL detection and the Windows `tern-db.exe` |
 | `src/tunnel.rs` | the ssh tunnel |
-| `src/driver/` | the `Driver` seam, the PostgreSQL driver and the SQL Server one (`mssql/`: login, catalog, messages, row editing, types) |
+| `src/driver/` | the `Driver` seam, the PostgreSQL driver, the SQL Server one (`mssql/`: login, catalog, messages, row editing, types) and the SQLite one (`sqlite.rs`) |
 | `src/dialect.rs`, `src/discover_mssql.rs` | quoting, reserved words and per-engine rules; Azure SQL and SQL Browser discovery |
 | `src/value.rs` | typed cell values: decoding the binary protocol and drawing them |
 | `src/worker.rs` | the thread that owns the tunnel, the login and the statements; the display cap |

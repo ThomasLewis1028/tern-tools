@@ -2525,6 +2525,12 @@ pub fn run(config: PathBuf, focus: Option<String>) -> Result<(), tern_sdk::Error
 			config.display()
 		))));
 	}
+	run_with(conns, config, focus)
+}
+
+/// [`run`] with the connections given: `tern-db open-file` shows one that is in no file. `config` is still the file the
+/// add and manage screens write to.
+pub fn run_with(conns: Vec<Connection>, config: PathBuf, focus: Option<String>) -> Result<(), tern_sdk::Error> {
 	let options =
 		Options::new().app("tern-db").version(env!("CARGO_PKG_VERSION")).feature(feature::EDIT).feature(feature::UNDO);
 	let mut session = crate::stdio::connect::<Msg>(
@@ -2591,6 +2597,7 @@ mod tests {
 			encrypt: None,
 			trust_server_certificate: None,
 			token_command: None,
+			create: false,
 			visibility: crate::config::Visibility::default(),
 		}
 	}
@@ -3232,5 +3239,48 @@ mod tests {
 		a.notice = None;
 		poll(&mut a);
 		assert!(a.notice.is_none());
+	}
+
+	#[test]
+	fn a_sqlite_file_connects_without_a_prompt_and_its_tables_fill_the_sidebar() {
+		let dir = std::env::temp_dir().join(format!("tern-db-app-sqlite-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let file = dir.join("shop.db");
+		let setup = rusqlite::Connection::open(&file).unwrap();
+		setup
+			.execute_batch(
+				"CREATE TABLE orders (id INTEGER PRIMARY KEY, item TEXT); CREATE VIEW open_orders AS SELECT * FROM orders;",
+			)
+			.unwrap();
+		drop(setup);
+		let (roots, guard) = scratch();
+		let config = roots.window.with_file_name("connections.toml");
+		let c = Connection::file("shop", file.to_string_lossy(), true, false);
+		let mut a = App::new(vec![c], config, None, None, roots);
+		a.scratch = Some(guard);
+		assert_eq!(a.link.where_text(), file.to_string_lossy());
+		a.start_link_here();
+		let deadline = Instant::now() + Duration::from_secs(20);
+		while a.link.side_rows.len() < 2 && Instant::now() < deadline {
+			a.drain_events();
+			std::thread::sleep(Duration::from_millis(20));
+		}
+		assert_eq!(a.link.phase, Phase::Ready, "a file has no login to ask about: {:?}", a.link.phase);
+		assert!(a.link.version.as_deref().is_some_and(|v| v.starts_with("SQLite 3.")));
+		let labels = |a: &App| a.link.side_rows.iter().map(|r| (r.depth, r.label.clone())).collect::<Vec<_>>();
+		assert_eq!(labels(&a), [(0, "shop.db".to_owned()), (1, "main".to_owned())], "the file, with its one schema");
+		let schema = a.link.side_rows[1].id.clone();
+		a.link.expanded.insert(schema);
+		a.rebuild_side();
+		assert_eq!(
+			labels(&a).iter().skip(2).map(|(_, l)| l.as_str()).collect::<Vec<_>>(),
+			["open_orders", "orders"],
+			"views and tables of main"
+		);
+		let orders = a.link.side_rows.iter().find(|r| r.label == "orders").unwrap();
+		assert_eq!(orders.detail, "table");
+		a.link.stop();
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

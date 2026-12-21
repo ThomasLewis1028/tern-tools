@@ -330,7 +330,7 @@ impl App {
 				list = list.selected(format!("{}.{i}", rows_id(key)));
 			}
 			for (i, r) in l.side_rows.iter().enumerate() {
-				list = list.child(side_item(i, r, key));
+				list = list.child(side_item(i, r, key, l.conn.kind.is_file()));
 			}
 			body = body.child(list);
 			if here
@@ -856,7 +856,9 @@ impl App {
 }
 
 /// One sidebar row as a list item: chevron or marker, indented name, muted detail, marker at the end.
-pub(super) fn side_item(i: usize, r: &sidebar::Row, conn: &str) -> ui::Item<Msg> {
+///
+/// A file has one database and one schema and nothing to choose from, so its rows have no menu of choices.
+pub(super) fn side_item(i: usize, r: &sidebar::Row, conn: &str, file: bool) -> ui::Item<Msg> {
 	let indent = "\u{2003}".repeat(r.depth * 2);
 	let label = match &r.target {
 		Target::Relation(..) => spans![indent, ui::span(r.label.clone()).style("strong")],
@@ -883,7 +885,7 @@ pub(super) fn side_item(i: usize, r: &sidebar::Row, conn: &str) -> ui::Item<Msg>
 	if r.hidden {
 		item = item.tone("muted");
 	}
-	row_menu(item, r, conn)
+	if file { item } else { row_menu(item, r, conn) }
 }
 
 /// The right-click menu of a database or schema row (DEC-044): choose what to show, or hide this one.

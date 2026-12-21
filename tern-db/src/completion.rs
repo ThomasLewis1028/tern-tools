@@ -154,9 +154,10 @@ impl Ctx<'_> {
 	}
 
 	/// An identifier token as the server reads it: PostgreSQL folds bare words to lower case and keeps quoted ones
-	/// as written; SQL Server's names are case-insensitive, so every name is lower-cased and compared that way.
+	/// as written; the names of SQL Server and SQLite are case-insensitive, so every name is lower-cased and compared that
+	/// way.
 	fn ident(&self, t: &Token) -> Option<String> {
-		let fold = |s: String| if self.dialect == Dialect::TSql { s.to_lowercase() } else { s };
+		let fold = |s: String| if self.dialect == Dialect::Postgres { s } else { s.to_lowercase() };
 		match t.kind {
 			Kind::Word => Some(self.text(t).to_lowercase()),
 			Kind::QuotedIdent if t.closed => {

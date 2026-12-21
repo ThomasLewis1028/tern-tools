@@ -44,6 +44,7 @@ fn conn(read_only: bool) -> Connection {
 		encrypt: Some(Encrypt::Required),
 		trust_server_certificate: Some(true),
 		token_command: None,
+		create: false,
 		visibility: tern_db::config::Visibility::default(),
 	}
 }

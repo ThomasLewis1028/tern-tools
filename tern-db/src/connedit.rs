@@ -201,6 +201,12 @@ pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// Puts `c`'s fields in `table`: existing keys keep their place and trailing comments, defaults are left out.
 fn fill(table: &mut Table, c: &Connection) {
 	set(table, "name", Some(Value::from(c.name.as_str())));
+	if c.kind.is_file() {
+		fill_file(table, c);
+		return;
+	}
+	set(table, "path", None);
+	set(table, "create", None);
 	set(table, "ssh", c.ssh.as_deref().map(Value::from));
 	set(table, "container", c.container.as_deref().map(Value::from));
 	set(table, "host", (c.host != "localhost").then(|| Value::from(c.host.as_str())));
@@ -230,6 +236,32 @@ fn fill(table: &mut Table, c: &Connection) {
 	set(table, "trust_server_certificate", c.trust_server_certificate.filter(|t| mssql && *t).map(Value::from));
 	set(table, "token_command", c.token_command.as_deref().filter(|_| mssql).map(Value::from));
 	fill_visibility(table, &c.visibility);
+}
+
+/// A SQLite connection: a file. Everything of a server is removed, which is what a connection that changes kind needs.
+fn fill_file(table: &mut Table, c: &Connection) {
+	for key in [
+		"ssh",
+		"container",
+		"host",
+		"port",
+		"database",
+		"user",
+		"sslmode",
+		"instance",
+		"auth",
+		"encrypt",
+		"trust_server_certificate",
+		"token_command",
+		"databases",
+		"schemas",
+	] {
+		set(table, key, None);
+	}
+	set(table, "kind", Some(Value::from(c.kind.key())));
+	set(table, "path", Some(Value::from(c.database.as_str())));
+	set(table, "read_only", Some(Value::from(c.read_only)));
+	set(table, "create", c.create.then(|| Value::from(true)));
 }
 
 /// `databases = [...]` and the `[connection.schemas]` table. A list that already says the same is left as written.
@@ -335,6 +367,7 @@ mod tests {
 			encrypt: None,
 			trust_server_certificate: None,
 			token_command: None,
+			create: false,
 			visibility: Visibility::default(),
 		}
 	}
@@ -549,5 +582,34 @@ mod tests {
 		c.user = "other".to_owned();
 		replace(&f, "qm", &c).unwrap();
 		assert_eq!(config::load(&f).unwrap()[0], c);
+	}
+
+	#[test]
+	fn a_sqlite_connection_is_written_as_a_file_and_leaves_no_server_keys_behind() {
+		let d = Dir::new("sqlite");
+		let f = d.file();
+		append(&f, &conn("qm")).unwrap();
+		let file = Connection::file("qm", "/data/app.db", false, true);
+		replace(&f, "qm", &file).unwrap();
+		let text = std::fs::read_to_string(&f).unwrap();
+		assert!(text.contains("kind = \"sqlite\"") && text.contains("path = \"/data/app.db\""), "{text}");
+		assert!(text.contains("create = true") && text.contains("read_only = false"), "{text}");
+		for stale in ["host", "port", "database", "user", "ssh", "sslmode"] {
+			assert!(!text.contains(&format!("{stale} =")), "{stale} stayed: {text}");
+		}
+		assert_eq!(config::load(&f).unwrap()[0], file);
+		// And back to a server: the file's keys go.
+		replace(&f, "qm", &conn("qm")).unwrap();
+		let text = std::fs::read_to_string(&f).unwrap();
+		assert!(!text.contains("path") && !text.contains("create"), "{text}");
+		assert_eq!(config::load(&f).unwrap()[0], conn("qm"));
+	}
+
+	#[test]
+	fn a_sqlite_connection_that_cannot_work_is_refused_before_it_is_saved() {
+		let (field, message) = check(&Connection::file("x", "data.db", true, false)).unwrap_err();
+		assert_eq!(field.as_deref(), Some("path"));
+		assert!(message.contains("absolute path"), "{message}");
+		assert!(check(&Connection::file("x", "/data/a.db", true, true)).is_err(), "create needs read_only off");
 	}
 }

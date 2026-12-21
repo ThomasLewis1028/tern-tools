@@ -40,6 +40,14 @@ enum Command {
 		/// The connection's name, as in connections.toml.
 		name: Option<String>,
 	},
+	/// Open one SQLite file without saving a connection for it: the window shows it alone, read-only unless `--write`.
+	OpenFile {
+		/// The database file.
+		path: PathBuf,
+		/// Allow writes (the file must exist).
+		#[arg(long)]
+		write: bool,
+	},
 	/// Add a connection: a form that can look for PostgreSQL servers on an ssh host, then tests and saves it.
 	Add {
 		/// For a pane that closes when the form is done (the plugin floats one): no "Open now".
@@ -127,12 +135,23 @@ fn main() -> ExitCode {
 }
 
 fn run(command: &Command, path: &std::path::Path) -> Result<(), String> {
-	// These show a broken configuration themselves, so they do not need a valid one.
+	// These show a broken configuration themselves, or do not read it, so they do not need a valid one.
 	match command {
 		Command::Add { popup } => return connui::run(path, &Start::Add, *popup).map_err(|e| e.to_string()),
 		Command::Connections { popup } => return connui::run(path, &Start::Manage, *popup).map_err(|e| e.to_string()),
 		Command::Edit { name, popup } => {
 			return connui::run(path, &Start::Edit(name.clone()), *popup).map_err(|e| e.to_string());
+		}
+		Command::OpenFile { path: file, write } => {
+			// `~/data.db` as typed into the plugin's prompt, which is quoted on its way here.
+			let typed = tern_db::export::expand_home(&file.to_string_lossy());
+			let full = std::fs::canonicalize(&typed).map_err(|e| format!("{}: {e}", typed.display()))?;
+			// The Windows extended-length prefix canonicalize adds is not a path SQLite or a person wants.
+			let text = full.to_string_lossy();
+			let text = text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned();
+			let name = full.file_name().map_or_else(|| text.clone(), |n| n.to_string_lossy().into_owned());
+			let conn = config::Connection::file(name.clone(), text, !*write, false);
+			return app::run_with(vec![conn], path.to_owned(), Some(name)).map_err(|e| e.to_string());
 		}
 		_ => {}
 	}
@@ -161,7 +180,11 @@ fn run(command: &Command, path: &std::path::Path) -> Result<(), String> {
 			}
 			app::run(path.to_owned(), name.clone()).map_err(|e| e.to_string())
 		}
-		Command::Add { .. } | Command::Connections { .. } | Command::Edit { .. } | Command::Secret { .. } => Ok(()),
+		Command::Add { .. }
+		| Command::Connections { .. }
+		| Command::Edit { .. }
+		| Command::OpenFile { .. }
+		| Command::Secret { .. } => Ok(()),
 	}
 }
 
@@ -181,8 +204,8 @@ fn print_table(connections: &[config::Connection]) {
 			[
 				c.name.clone(),
 				c.ssh.clone().unwrap_or_else(|| "-".to_owned()),
-				format!("{}:{}/{}", c.host, c.port, c.database),
-				c.user.clone(),
+				c.address(),
+				if c.user.is_empty() { "-".to_owned() } else { c.user.clone() },
 				if c.read_only { "read-only" } else { "read-write" }.to_owned(),
 			]
 		})

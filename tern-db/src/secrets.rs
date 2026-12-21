@@ -122,11 +122,12 @@ pub struct Found {
 }
 
 /// Whether logging in to `conn` takes a password (PostgreSQL always may; SQL Server for a SQL login or a Windows login
-/// with a named user, not for Entra or the current Windows user).
+/// with a named user, not for Entra or the current Windows user; SQLite never: a file has no login).
 pub fn needs_password(conn: &Connection) -> bool {
 	match conn.kind {
 		Kind::Postgres => true,
 		Kind::Mssql => crate::driver::mssql::uses_password(conn),
+		Kind::Sqlite => false,
 	}
 }
 
@@ -397,6 +398,7 @@ mod tests {
 			encrypt: None,
 			trust_server_certificate: None,
 			token_command: None,
+			create: false,
 			visibility: crate::config::Visibility::default(),
 		}
 	}

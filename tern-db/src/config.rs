@@ -14,6 +14,8 @@ pub enum Kind {
 	Postgres,
 	/// Microsoft SQL Server and Azure SQL (TDS).
 	Mssql,
+	/// A SQLite database file on this machine.
+	Sqlite,
 }
 
 impl Kind {
@@ -22,6 +24,7 @@ impl Kind {
 		match self {
 			Self::Postgres => "postgres",
 			Self::Mssql => "mssql",
+			Self::Sqlite => "sqlite",
 		}
 	}
 
@@ -30,15 +33,22 @@ impl Kind {
 		match self {
 			Self::Postgres => "PostgreSQL",
 			Self::Mssql => "SQL Server",
+			Self::Sqlite => "SQLite",
 		}
 	}
 
-	/// The port a server of this kind listens on unless told otherwise.
+	/// The port a server of this kind listens on unless told otherwise; 0 for a file, which has none.
 	pub const fn default_port(self) -> u16 {
 		match self {
 			Self::Postgres => 5432,
 			Self::Mssql => 1433,
+			Self::Sqlite => 0,
 		}
+	}
+
+	/// Whether the database is a file on this machine rather than a server: no host, port, login, tunnel or password.
+	pub const fn is_file(self) -> bool {
+		matches!(self, Self::Sqlite)
 	}
 
 	/// The SQL this engine speaks.
@@ -46,6 +56,7 @@ impl Kind {
 		match self {
 			Self::Postgres => crate::dialect::Dialect::Postgres,
 			Self::Mssql => crate::dialect::Dialect::TSql,
+			Self::Sqlite => crate::dialect::Dialect::Sqlite,
 		}
 	}
 }
@@ -171,7 +182,8 @@ pub struct Connection {
 	pub host: String,
 	/// The database port.
 	pub port: u16,
-	/// The database name.
+	/// The database name. SQLite: the path of the database file (`path` in `connections.toml`), with a leading `~/`
+	/// meaning the home directory.
 	pub database: String,
 	/// The role.
 	pub user: String,
@@ -198,9 +210,52 @@ pub struct Connection {
 	/// SQL Server with `auth = "entra"`: the command that prints the access token; `None` is the Azure CLI, Windows's under WSL first ([`ENTRA_SOURCES`]).
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub token_command: Option<String>,
+	/// SQLite: make the file when it is missing. Off by default, so a mistyped path is an error and not a new, empty
+	/// database. Needs `read_only = false`.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub create: bool,
 	/// The databases and schemas the sidebar shows (DEC-044).
 	#[serde(flatten)]
 	pub visibility: Visibility,
+}
+
+impl Connection {
+	/// A SQLite connection to the file at `path`: everything that belongs to a server is empty.
+	pub fn file(name: impl Into<String>, path: impl Into<String>, read_only: bool, create: bool) -> Self {
+		Self {
+			name: name.into(),
+			kind: Kind::Sqlite,
+			ssh: None,
+			host: "localhost".to_owned(),
+			port: Kind::Sqlite.default_port(),
+			database: path.into(),
+			user: String::new(),
+			read_only,
+			sslmode: SslMode::Prefer,
+			container: None,
+			instance: None,
+			auth: None,
+			encrypt: None,
+			trust_server_certificate: None,
+			token_command: None,
+			create,
+			visibility: Visibility::default(),
+		}
+	}
+
+	/// The SQLite file this connection opens, with `~/` expanded; `None` for a server.
+	pub fn file_path(&self) -> Option<PathBuf> {
+		self.kind.is_file().then(|| crate::export::expand_home(&self.database))
+	}
+
+	/// Where the database is, for a row or a title: `host:port/database`, or the file's path.
+	pub fn address(&self) -> String {
+		if self.kind.is_file() {
+			self.database.clone()
+		} else {
+			format!("{}:{}/{}", self.host, self.port, self.database)
+		}
+	}
 }
 
 /// A configuration problem, worded for a person.
@@ -329,7 +384,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Vec<Connection>, ConfigError> {
 	Ok(out)
 }
 
-const FIELDS: [&str; 17] = [
+const FIELDS: [&str; 19] = [
 	"name",
 	"kind",
 	"ssh",
@@ -345,12 +400,34 @@ const FIELDS: [&str; 17] = [
 	"encrypt",
 	"trust_server_certificate",
 	"token_command",
+	"path",
+	"create",
 	"databases",
 	"schemas",
 ];
 
 /// The fields only a SQL Server connection has.
 const MSSQL_ONLY: [&str; 5] = ["instance", "auth", "encrypt", "trust_server_certificate", "token_command"];
+
+/// The fields only a SQLite connection has.
+const SQLITE_ONLY: [&str; 2] = ["path", "create"];
+
+/// The fields a server has and a file does not.
+const SERVER_ONLY: [&str; 13] = [
+	"ssh",
+	"host",
+	"port",
+	"database",
+	"user",
+	"sslmode",
+	"container",
+	"instance",
+	"auth",
+	"encrypt",
+	"trust_server_certificate",
+	"token_command",
+	"databases",
+];
 
 fn validate(t: &toml::Table, what: &str, path: &Path) -> Result<Connection, ConfigError> {
 	let err = |field: &str, problem: String| ConfigError::Field {
@@ -382,10 +459,17 @@ fn validate(t: &toml::Table, what: &str, path: &Path) -> Result<Connection, Conf
 	let kind = match string("kind")?.as_deref() {
 		None | Some("postgres") => Kind::Postgres,
 		Some("mssql") => Kind::Mssql,
+		Some("sqlite") => Kind::Sqlite,
 		Some(other) => {
-			return Err(err("kind", format!("is {other:?}; use \"postgres\" or \"mssql\"")));
+			return Err(err("kind", format!("is {other:?}; use \"postgres\", \"mssql\" or \"sqlite\"")));
 		}
 	};
+	if kind == Kind::Sqlite {
+		return validate_sqlite(t, name, &err, string("path")?);
+	}
+	if let Some(f) = SQLITE_ONLY.iter().find(|f| t.contains_key(**f)) {
+		return Err(err(f, "only applies to kind = \"sqlite\"".to_owned()));
+	}
 	match kind {
 		Kind::Postgres => {
 			if let Some(f) = MSSQL_ONLY.iter().find(|f| t.contains_key(**f)) {
@@ -400,6 +484,7 @@ fn validate(t: &toml::Table, what: &str, path: &Path) -> Result<Connection, Conf
 				));
 			}
 		}
+		Kind::Sqlite => unreachable!("returned above"),
 	}
 	let ssh = string("ssh")?.filter(|s| !s.is_empty());
 	if let Some(alias) = &ssh
@@ -420,7 +505,7 @@ fn validate(t: &toml::Table, what: &str, path: &Path) -> Result<Connection, Conf
 		Some(other) => return Err(err("port", format!("must be an integer, not {}", other.type_str()))),
 	};
 	let auth = match (kind, string("auth")?.as_deref()) {
-		(Kind::Postgres, _) => None,
+		(Kind::Postgres | Kind::Sqlite, _) => None,
 		(Kind::Mssql, None | Some("sql")) => Some(Auth::Sql),
 		(Kind::Mssql, Some("windows")) => Some(Auth::Windows),
 		(Kind::Mssql, Some("entra")) => Some(Auth::Entra),
@@ -430,6 +515,7 @@ fn validate(t: &toml::Table, what: &str, path: &Path) -> Result<Connection, Conf
 	};
 	let (database, user) = match kind {
 		Kind::Postgres => (required("database")?, required("user")?),
+		Kind::Sqlite => unreachable!("returned above"),
 		Kind::Mssql => {
 			// The database is optional: the login's default is used. The user is for SQL logins (required) and for a
 			// Windows login that names its domain user; Entra gets its identity from the token.
@@ -556,8 +642,47 @@ fn validate(t: &toml::Table, what: &str, path: &Path) -> Result<Connection, Conf
 		encrypt,
 		trust_server_certificate,
 		token_command,
+		create: false,
 		visibility,
 	})
+}
+
+/// A SQLite connection: a name, the file's `path`, whether it may write (`read_only`) and whether a missing file is made
+/// (`create`). Everything that belongs to a server is refused rather than ignored.
+fn validate_sqlite(
+	t: &toml::Table,
+	name: String,
+	err: &dyn Fn(&str, String) -> ConfigError,
+	path: Option<String>,
+) -> Result<Connection, ConfigError> {
+	if let Some(f) = SERVER_ONLY.iter().find(|f| t.contains_key(**f)) {
+		let hint = if *f == "database" { "; the file is `path`" } else { "" };
+		return Err(err(f, format!("does not apply to kind = \"sqlite\"{hint}")));
+	}
+	if t.contains_key("schemas") {
+		return Err(err("schemas", "does not apply to kind = \"sqlite\"".to_owned()));
+	}
+	let path = path
+		.filter(|p| !p.trim().is_empty())
+		.ok_or_else(|| err("path", "is required and must not be empty".to_owned()))?;
+	if path.chars().any(char::is_control) {
+		return Err(err("path", "must not contain control characters".to_owned()));
+	}
+	let expanded = crate::export::expand_home(&path);
+	if !expanded.is_absolute() {
+		return Err(err("path", format!("{path:?} must be an absolute path, or start with `~/`")));
+	}
+	let flag = |field: &str, default: bool| match t.get(field) {
+		None => Ok(default),
+		Some(toml::Value::Boolean(b)) => Ok(*b),
+		Some(other) => Err(err(field, format!("must be true or false, not {}", other.type_str()))),
+	};
+	let read_only = flag("read_only", true)?;
+	let create = flag("create", false)?;
+	if create && read_only {
+		return Err(err("create", "needs read_only = false: a read-only connection cannot make the file".to_owned()));
+	}
+	Ok(Connection::file(name, path, read_only, create))
 }
 
 /// `field = ["a", "b"]`: names that are not empty, each once, in the order written. `None` when the key is absent.
@@ -866,5 +991,53 @@ user = "klods"
 			"server order; a name the server lost is not shown"
 		);
 		assert!(v.shows_database(&server, false, "master") && !v.shows_database(&server, false, "Accounting"));
+	}
+
+	const FILE: &str = r#"
+[[connection]]
+name = "app data"
+kind = "sqlite"
+path = "/var/lib/app/data.db"
+"#;
+
+	#[test]
+	fn a_sqlite_connection_is_a_file_and_read_only_by_default() {
+		let c = parse_str(FILE).unwrap().remove(0);
+		assert_eq!(
+			(c.kind, c.database.as_str(), c.read_only, c.create),
+			(Kind::Sqlite, "/var/lib/app/data.db", true, false)
+		);
+		assert_eq!((c.host.as_str(), c.port, c.user.as_str(), c.ssh.as_deref()), ("localhost", 0, "", None));
+		assert_eq!(c.address(), "/var/lib/app/data.db");
+		let c = parse_str(&format!("{FILE}read_only = false\ncreate = true\n")).unwrap().remove(0);
+		assert!((!c.read_only, c.create) == (true, true));
+		let home = parse_str("[[connection]]\nname = \"h\"\nkind = \"sqlite\"\npath = \"~/x.db\"\n").unwrap().remove(0);
+		assert!(home.file_path().unwrap().is_absolute(), "~/ is the home directory");
+	}
+
+	#[test]
+	fn a_sqlite_connection_refuses_what_a_file_does_not_have_and_what_cannot_work() {
+		let bad = |extra: &str| parse_str(&format!("{FILE}{extra}\n")).unwrap_err();
+		for field in [
+			"host = \"h\"",
+			"port = 1",
+			"user = \"u\"",
+			"ssh = \"s\"",
+			"container = \"c\"",
+			"sslmode = \"disable\"",
+			"auth = \"sql\"",
+		] {
+			let e = bad(field);
+			assert!(e.contains("does not apply to kind = \"sqlite\""), "{field}: {e}");
+		}
+		assert!(bad("database = \"x\"").contains("the file is `path`"));
+		assert!(bad("create = true").contains("needs read_only = false"));
+		assert!(bad("create = \"yes\"").contains("must be true or false"));
+		let e = parse_str("[[connection]]\nname = \"a\"\nkind = \"sqlite\"\n").unwrap_err();
+		assert!(e.contains("`path` is required"), "{e}");
+		let e = parse_str("[[connection]]\nname = \"a\"\nkind = \"sqlite\"\npath = \"data.db\"\n").unwrap_err();
+		assert!(e.contains("absolute path"), "a relative path depends on where the program started: {e}");
+		let e = parse_str(&GOOD.replace("kind = \"postgres\"", "kind = \"postgres\"\npath = \"/x\"")).unwrap_err();
+		assert!(e.contains("only applies to kind = \"sqlite\""), "{e}");
 	}
 }

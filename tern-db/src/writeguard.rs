@@ -28,6 +28,7 @@ pub fn classify(dialect: Dialect, sql: &str) -> Class {
 	match dialect {
 		Dialect::Postgres => classify_pg(sql),
 		Dialect::TSql => classify_tsql(sql),
+		Dialect::Sqlite => classify_sqlite(sql),
 	}
 }
 
@@ -98,6 +99,119 @@ fn classify_pg(sql: &str) -> Class {
 						Class { read_only: true, verb: "WITH".to_owned() }
 					}
 				}
+				_ => write("WITH"),
+			}
+		}
+		other => write(other),
+	}
+}
+
+/// PRAGMAs that only report when given no value, and then mean "what is it": `PRAGMA user_version`. With a value, either
+/// as `= 3` or as `(3)`, they set it. Everything else (`wal_checkpoint`, `incremental_vacuum`, `optimize`…) may write
+/// the file or its settings.
+const SQLITE_READ_PRAGMAS: [&str; 26] = [
+	"APPLICATION_ID",
+	"COLLATION_LIST",
+	"COMPILE_OPTIONS",
+	"DATA_VERSION",
+	"DATABASE_LIST",
+	"ENCODING",
+	"FOREIGN_KEYS",
+	"FREELIST_COUNT",
+	"FUNCTION_LIST",
+	"JOURNAL_MODE",
+	"MAX_PAGE_COUNT",
+	"MODULE_LIST",
+	"PAGE_COUNT",
+	"PAGE_SIZE",
+	"PRAGMA_LIST",
+	"QUERY_ONLY",
+	"READ_UNCOMMITTED",
+	"RECURSIVE_TRIGGERS",
+	"SCHEMA_VERSION",
+	"SECURE_DELETE",
+	"SYNCHRONOUS",
+	"TEMP_STORE",
+	"USER_VERSION",
+	"WAL_AUTOCHECKPOINT",
+	"BUSY_TIMEOUT",
+	"CACHE_SIZE",
+];
+
+/// PRAGMAs that take a table, index or count as their argument, and report: `PRAGMA table_info(t)`.
+const SQLITE_ARG_PRAGMAS: [&str; 10] = [
+	"FOREIGN_KEY_CHECK",
+	"FOREIGN_KEY_LIST",
+	"INDEX_INFO",
+	"INDEX_LIST",
+	"INDEX_XINFO",
+	"INTEGRITY_CHECK",
+	"QUICK_CHECK",
+	"TABLE_INFO",
+	"TABLE_LIST",
+	"TABLE_XINFO",
+];
+
+/// SQLite: a statement reads when it is a `SELECT`, `VALUES`, `EXPLAIN` (which plans and does not run), a `WITH` whose
+/// main statement is a `SELECT`, or a [`SQLITE_READ_PRAGMAS`] pragma without a value. Everything else is a write,
+/// including `ATTACH`, `VACUUM`, `BEGIN`, `COMMIT` and `REINDEX`. (`SELECT` cannot write in SQLite, `SELECT … INTO`
+/// does not exist and the extension loader is off.)
+fn classify_sqlite(sql: &str) -> Class {
+	let chars: Vec<char> = sql.chars().collect();
+	let mut words: Vec<(String, usize)> = Vec::new();
+	let mut depth = 0usize;
+	let mut leading = true;
+	let mut assigns = false;
+	let mut parens = false;
+	for t in lex(Dialect::Sqlite, &chars) {
+		match t.kind {
+			Kind::Space | Kind::LineComment | Kind::BlockComment | Kind::Semicolon => {}
+			Kind::Word => {
+				leading = false;
+				words.push((chars[t.start..t.end].iter().collect::<String>().to_uppercase(), depth));
+			}
+			Kind::Punct if chars[t.start] == '(' => {
+				if !leading {
+					depth += 1;
+					parens = true;
+				}
+			}
+			Kind::Punct if chars[t.start] == ')' => depth = depth.saturating_sub(1),
+			Kind::Punct if chars[t.start] == '=' => {
+				leading = false;
+				assigns = true;
+			}
+			_ => leading = false,
+		}
+	}
+	let Some((first, _)) = words.first() else { return Class { read_only: true, verb: String::new() } };
+	let write = |verb: &str| Class { read_only: false, verb: verb.to_owned() };
+	let read = |verb: &str| Class { read_only: true, verb: verb.to_owned() };
+	match first.as_str() {
+		"SELECT" | "VALUES" => read(first),
+		"EXPLAIN" => read("EXPLAIN"),
+		"PRAGMA" => {
+			// `PRAGMA main.table_info(t)`: the name is the last word outside the parentheses.
+			let name = words.iter().skip(1).rev().find(|(_, d)| *d == 0).map(|(w, _)| w.as_str());
+			let reads = match name {
+				Some(_) if assigns => false,
+				Some(n) if parens => SQLITE_ARG_PRAGMAS.contains(&n),
+				Some(n) => SQLITE_READ_PRAGMAS.contains(&n) || SQLITE_ARG_PRAGMAS.contains(&n),
+				None => false,
+			};
+			if reads { read("PRAGMA") } else { write("PRAGMA") }
+		}
+		"WITH" => {
+			if let Some((w, _)) =
+				words.iter().find(|(w, _)| matches!(w.as_str(), "INSERT" | "UPDATE" | "DELETE" | "REPLACE"))
+			{
+				return write(&format!("WITH … {w}"));
+			}
+			let main = words.iter().skip(1).find(|(w, d)| {
+				*d == 0 && matches!(w.as_str(), "SELECT" | "VALUES" | "INSERT" | "UPDATE" | "DELETE" | "REPLACE")
+			});
+			match main {
+				Some((w, _)) if matches!(w.as_str(), "SELECT" | "VALUES") => read("WITH"),
 				_ => write("WITH"),
 			}
 		}
@@ -409,5 +523,56 @@ mod tests {
 		assert!(!changes_database(Dialect::TSql, "select 'use x'"));
 		assert!(!changes_database(Dialect::TSql, "select use_count from t"));
 		assert!(!changes_database(Dialect::Postgres, "use x"));
+	}
+
+	fn lite(sql: &str) -> Class {
+		super::classify(Dialect::Sqlite, sql)
+	}
+
+	#[test]
+	fn sqlite_reads_are_selects_values_explains_and_reporting_pragmas() {
+		for sql in [
+			"SELECT 1",
+			"select * from \"Sets\" where name = 'delete from x'",
+			"VALUES (1), (2)",
+			"EXPLAIN INSERT INTO t VALUES (1)",
+			"EXPLAIN QUERY PLAN DELETE FROM t",
+			"WITH n(i) AS (SELECT 1) SELECT * FROM n",
+			"PRAGMA table_info(sets)",
+			"PRAGMA main.table_xinfo(\"sets\")",
+			"PRAGMA user_version",
+			"PRAGMA foreign_key_check",
+			"PRAGMA index_list('sets');",
+			"-- note\nSELECT 1",
+			"",
+		] {
+			assert!(lite(sql).read_only, "{sql}");
+		}
+	}
+
+	#[test]
+	fn sqlite_writes_are_everything_else_and_pragmas_that_set() {
+		for (sql, verb) in [
+			("INSERT INTO t VALUES (1)", "INSERT"),
+			("REPLACE INTO t VALUES (1)", "REPLACE"),
+			("UPDATE t SET a = 1", "UPDATE"),
+			("DELETE FROM t", "DELETE"),
+			("CREATE TABLE t (a)", "CREATE"),
+			("DROP TABLE t", "DROP"),
+			("ATTACH DATABASE 'x.db' AS x", "ATTACH"),
+			("VACUUM", "VACUUM"),
+			("BEGIN", "BEGIN"),
+			("COMMIT", "COMMIT"),
+			("PRAGMA user_version = 3", "PRAGMA"),
+			("PRAGMA user_version(3)", "PRAGMA"),
+			("PRAGMA journal_mode = WAL", "PRAGMA"),
+			("PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA"),
+			("PRAGMA optimize", "PRAGMA"),
+			("WITH n AS (SELECT 1) INSERT INTO t SELECT * FROM n", "WITH … INSERT"),
+			("WITH n AS (SELECT 1) DELETE FROM t", "WITH … DELETE"),
+		] {
+			let c = lite(sql);
+			assert!(!c.read_only && c.verb == verb, "{sql}: {c:?}");
+		}
 	}
 }
